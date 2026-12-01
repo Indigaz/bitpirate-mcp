@@ -1,0 +1,7 @@
+#!/bin/sh
+# Launcher for the bitpirate-mcp stdio server.
+# Clears PYTHONPATH: agent terminal/session envs often export their own
+# install site-packages, which shadows the venv's mcp package and crashes
+# the server (mcp 2.x mcp_types import vs the 1.x API this server uses).
+# Resolves the venv relative to this script's location.
+exec env -u PYTHONPATH "$(dirname "$0")/../.venv/bin/python" -m buspirate_mcp
