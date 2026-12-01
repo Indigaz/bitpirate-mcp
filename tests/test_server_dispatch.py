@@ -22,6 +22,7 @@ TOOL_ARGS = {
     "read_output": {"session_id": "t"},
     "send_command": {"session_id": "t", "command": "help"},
     "close_uart": {"session_id": "t"},
+    "uart_ping": {"message": "PING\n", "repeats": 2, "window_ms": 100},
     "set_voltage": {"voltage_v": 3.3, "current_limit_ma": 100, "_confirmed": True},
     "set_power": {"enable": True, "_confirmed": True},
     "enter_download_mode": {"boot_pin": 0, "reset_pin": 1},
@@ -39,6 +40,7 @@ TOOL_ARGS = {
     "spi_flash_erase": {"_confirmed": True},
     "close_spi": {"session_id": "t"},
     "open_i2c": {"engagement_name": "test"},
+    "dio_toggle": {"pin": 4},
     "i2c_scan": {"session_id": "t"},
     "i2c_read": {"session_id": "t", "device_addr": "0x50"},
     "i2c_write": {

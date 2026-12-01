@@ -260,6 +260,56 @@ async def tool_close_uart(
     return {"closed": True, "session_id": session_id}
 
 
+async def tool_uart_ping(
+    hardware: Any,
+    message: str = "PING\n",
+    repeats: int = 3,
+    window_ms: int = 5000,
+) -> dict[str, Any]:
+    """Send a UART probe burst and capture the response for a bounded window.
+
+    Sends ``message`` x ``repeats`` over the active UART session, then reads
+    (no-flush ``uread``) until ``window_ms`` elapses and returns the captured
+    bytes plus stats. Note: the first write reconfigures the UART service,
+    which flushes stale RX - any target output arriving before the write is
+    discarded (by design: clean start).
+    """
+    if not isinstance(message, str) or not message:
+        raise ValueError("message must be a non-empty string")
+    if (
+        not isinstance(repeats, int)
+        or isinstance(repeats, bool)
+        or not 1 <= repeats <= 50
+    ):
+        raise ValueError(f"repeats must be an int 1-50, got: {repeats!r}")
+    if (
+        not isinstance(window_ms, int)
+        or isinstance(window_ms, bool)
+        or not 100 <= window_ms <= 10000
+    ):
+        raise ValueError(f"window_ms must be an int 100-10000, got: {window_ms!r}")
+    payload = (message * repeats).encode("utf-8")
+    hardware.write(payload)
+    received = b""
+    deadline = time.monotonic() + window_ms / 1000.0
+    while time.monotonic() < deadline:
+        chunk = hardware.read() or b""
+        received += chunk
+        await asyncio.sleep(0.05)
+    text = received.decode("utf-8", "replace")
+    echo_count = text.count(message)
+    return {
+        "message": message,
+        "repeats": repeats,
+        "window_ms": window_ms,
+        "sent_bytes": len(payload),
+        "received_bytes": len(received),
+        "received_hex": received.hex(),
+        "received_text": text,
+        "echo_count": echo_count,
+    }
+
+
 async def tool_set_voltage(
     hardware: Any,
     voltage_v: float,
@@ -1020,6 +1070,21 @@ async def tool_pulse(
     """Inverse pulse on a GPIO pin for duration_us microseconds."""
     hardware.pulse_pin(pin, duration_us)
     return {"pin": pin, "duration_us": int(duration_us)}
+
+
+async def tool_dio_toggle(
+    hardware: Any,
+    pin: int,
+) -> dict[str, Any]:
+    """Toggle a GPIO pin: read the current level, drive the opposite.
+
+    The pin is left as an output. (The firmware's DIO ``toggle`` command is
+    a blinking primitive - H/L repeat for a duration - so state inversion
+    is composed here from read_pin + set_pin_output.)
+    """
+    previous = hardware.read_pin(pin)
+    hardware.set_pin_output(pin, previous == 0)
+    return {"pin": pin, "previous": previous, "now": 1 - previous}
 
 
 async def tool_pull_up(
