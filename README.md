@@ -44,7 +44,7 @@ MCP client (Claude Code, Hermes, any MCP host)
 server.py            tool definitions + dispatch + safety tiers + session mgmt
   |
   v
-tools.py             51 tool implementations (protocol-agnostic where possible)
+tools.py             53 tool implementations (protocol-agnostic where possible)
   |
   v
 bitpirate_hardware.py  THE device layer (the only firmware-specific module)
@@ -71,7 +71,7 @@ Every command string in the driver was taken from the v1.8 firmware source -
 `SpiFlashShell.cpp`, `SpiController.cpp`, `DioController.cpp`,
 `UserInputManager.cpp`, `ActionDispatcher.cpp` - not assumed.
 
-## Tools (51)
+## Tools (53)
 
 Safety tiers: **read-only** (full autonomy), **allowed-write** (autonomous,
 logged), **approval-write** (blocks until a human confirms with
@@ -85,6 +85,7 @@ double-gated for destructive operations).
 | `verify_connection` | read-only | DIO `measure` edge/frequency detector on TX/RX |
 | `scan_baud` | read-only | baud probing over a UART session |
 | `open_uart` / `send_command` / `close_uart` | allowed-write | console interaction with targets |
+| `uart_ping` | allowed-write | probe burst (message x repeats) + bounded response capture with echo count |
 | `read_output` | read-only | non-blocking capture of target output |
 | `enter_download_mode` | allowed-write | boot/EN pin toggling (0-48 GPIO) |
 | `read_flash` | allowed-write | esptool through the firmware UART **bridge** |
@@ -129,6 +130,7 @@ double-gated for destructive operations).
 | Tool | Tier | Notes |
 |---|---|---|
 | `set_pin` / `read_pin` | allowed / read | GPIO drive and sample |
+| `dio_toggle` | allowed-write | read a pin and drive the opposite level |
 | `pulse` | allowed-write | timed pulse on a pin |
 | `pull_up` / `pull_down` | allowed-write | weak-pull configuration |
 | `pwm_set` / `pwm_stop` | allowed-write | hardware PWM (50 Hz-~100 kHz) |
@@ -183,7 +185,7 @@ needed for first use - the firmware keeps its SPI pin map in NVS
 
 ## Testing & verification
 
-- **287 unit tests**, all passing. The device layer is tested with a
+- **301 unit tests**, all passing. The device layer is tested with a
   **transcript-driven protocol mock** (`FakeSerial`): scripted firmware
   transcripts are released only after the triggering command is written,
   simulating real round-trip latency so command/response pairing cannot bleed
@@ -272,7 +274,7 @@ needed for first use - the firmware keeps its SPI pin map in NVS
   [Christian Brooks](https://github.com/Indigaz) (Indigaz), who owns the
   hardware, set the goals, and reviews the work.
 - **Method**: every firmware-facing string is grounded in v1.8 source; the
-  whole port is test-first (287 unit tests) and verified end-to-end on a real
+  whole port is test-first (301 unit tests) and verified end-to-end on a real
   two-board rig (92/92 protocol battery) before each phase ships.
 
 ## License
