@@ -12,6 +12,8 @@ from buspirate_mcp.tools import (
     tool_read_output,
     tool_send_command,
     tool_close_uart,
+    tool_uart_ping,
+    tool_dio_toggle,
     tool_set_voltage,
     tool_set_power,
     tool_enter_download_mode,
@@ -1247,3 +1249,68 @@ class TestCloseI2C:
         mock_hw.reset_mode.assert_called_once()
 
 
+
+
+class TestDioToggle:
+    @pytest.mark.asyncio
+    async def test_prev_high_drives_low(self):
+        mock_hw = MagicMock()
+        mock_hw.read_pin.return_value = 1
+        result = await tool_dio_toggle(hardware=mock_hw, pin=4)
+        mock_hw.set_pin_output.assert_called_once_with(4, False)
+        assert result == {"pin": 4, "previous": 1, "now": 0}
+
+    @pytest.mark.asyncio
+    async def test_prev_low_drives_high(self):
+        mock_hw = MagicMock()
+        mock_hw.read_pin.return_value = 0
+        result = await tool_dio_toggle(hardware=mock_hw, pin=17)
+        mock_hw.set_pin_output.assert_called_once_with(17, True)
+        assert result == {"pin": 17, "previous": 0, "now": 1}
+
+
+class TestUartPing:
+    @pytest.mark.asyncio
+    async def test_captures_response(self):
+        mock_hw = MagicMock()
+        mock_hw.read.side_effect = [b"PONG\r\n", b"", b""]
+        result = await tool_uart_ping(
+            hardware=mock_hw, message="PING\n", repeats=2, window_ms=100,
+        )
+        mock_hw.write.assert_called_once_with(b"PING\nPING\n")
+        assert result["sent_bytes"] == 10
+        assert result["received_text"] == "PONG\r\n"
+        assert result["received_bytes"] == 6
+        assert result["echo_count"] == 0
+        assert "PONG" in result["received_text"]
+
+    @pytest.mark.asyncio
+    async def test_counts_echoes(self):
+        mock_hw = MagicMock()
+        mock_hw.read.side_effect = [b"PING\n", b""]
+        result = await tool_uart_ping(
+            hardware=mock_hw, message="PING\n", repeats=1, window_ms=100,
+        )
+        assert result["echo_count"] == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"message": ""},
+            {"message": 123},
+            {"repeats": 0},
+            {"repeats": 51},
+            {"repeats": True},
+            {"window_ms": 50},
+            {"window_ms": 20000},
+            {"window_ms": True},
+        ],
+    )
+    async def test_rejects_bad_params(self, kwargs):
+        mock_hw = MagicMock()
+        params = {"message": "PING\n", "repeats": 1, "window_ms": 100}
+        params.update(kwargs)
+        with pytest.raises(ValueError):
+            await tool_uart_ping(hardware=mock_hw, **params)
+        mock_hw.write.assert_not_called()

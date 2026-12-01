@@ -168,6 +168,24 @@ TOOL_DEFINITIONS = [
         },
     ),
     Tool(
+        name="uart_ping",
+        description=(
+            "Send a UART probe burst and capture the response. Sends message "
+            "x repeats over the active UART session, then reads (no-flush) for "
+            "window_ms and returns the captured bytes and echo count. "
+            "[allowed-write] [Duration: ~window_ms plus console round-trips.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "default": "PING\n", "description": "Probe text to send"},
+                "repeats": {"type": "integer", "default": 3, "minimum": 1, "maximum": 50},
+                "window_ms": {"type": "integer", "default": 5000, "minimum": 100, "maximum": 10000},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
         name="set_voltage",
         description=(
             "Set power supply voltage (0.8-5.0V) and current limit (0-500mA). "
@@ -814,6 +832,20 @@ TOOL_DEFINITIONS = [
         },
     ),
     Tool(
+        name="dio_toggle",
+        description=(
+            "Toggle a GPIO pin: read the current level and drive the opposite. "
+            "Leaves the pin as an output. [write] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "pin": {"type": "integer", "description": "ESP32 GPIO (0-48)"},
+            },
+            "required": ["pin"],
+        },
+    ),
+    Tool(
         name="pull_up",
         description=(
             "Enable the internal pull-up resistor on a GPIO pin. "
@@ -1022,6 +1054,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             result = await tools.tool_close_uart(
                 session_manager=session_manager,
                 session_id=arguments["session_id"],
+            )
+
+        elif name == "uart_ping":
+            hw = _get_hardware()
+            result = await tools.tool_uart_ping(
+                hardware=hw,
+                message=arguments.get("message", "PING\n"),
+                repeats=arguments.get("repeats", 3),
+                window_ms=arguments.get("window_ms", 5000),
             )
 
         elif name == "set_voltage":
@@ -1257,6 +1298,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 hardware=hw,
                 pin=arguments["pin"],
                 duration_us=arguments["duration_us"],
+            )
+
+        elif name == "dio_toggle":
+            hw = _get_hardware()
+            result = await tools.tool_dio_toggle(
+                hardware=hw,
+                pin=arguments["pin"],
             )
 
         elif name == "pull_up":
