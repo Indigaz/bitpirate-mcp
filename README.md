@@ -50,7 +50,7 @@ tools.py             53 tool implementations (protocol-agnostic where possible)
 bitpirate_hardware.py  THE device layer (the only firmware-specific module)
   |  pyserial, /dev/ttyACM0 @115200
   v
-ESP32-S3 running ESP32-Bit-Pirate v1.8 text console
+ESP32-S3 running ESP32-Bit-Pirate firmware (text console)
 ```
 
 The console driver has two read modes, both grounded in the firmware's actual
@@ -160,19 +160,27 @@ Register with an MCP host (`.mcp.json`):
 {
   "mcpServers": {
     "bitpirate": {
-      "command": "/absolute/path/to/bitpirate-mcp/.venv/bin/python",
-      "args": ["-m", "buspirate_mcp"]
+      "command": "/absolute/path/to/bitpirate-mcp/bin/launch-bitpirate-mcp",
+      "args": []
     }
   }
 }
 ```
 
+`bin/launch-bitpirate-mcp` (the `command` above) clears `PYTHONPATH` before
+starting the server: agent-host environments often export their own
+site-packages, which shadows the venv's `mcp` package and crashes the import.
+From a clean shell, plain `.venv/bin/python -m buspirate_mcp` works too.
+
 Board requirements: an ESP32-S3 devkit running
-[ESP32-Bit-Pirate](https://github.com/geo-tp/ESP32-Bit-Pirate) v1.x,
-exposing a USB CDC console (`/dev/ttyACM0` on Linux). No pin configuration
-needed for first use - the firmware keeps its SPI pin map in NVS
-(defaults on a typical Bit-Pirate build: MOSI 40, MISO 39, SCLK 41, CS 4,
-20 MHz, WP 7); `spi_config` re-points any free GPIO.
+[ESP32-Bit-Pirate](https://github.com/geo-tp/ESP32-Bit-Pirate) firmware that
+carries the MCP driver commands - the upstream `pioarduino` branch (Dec 2026+,
+which merged #201-203: `xfer`, `uread`, `wizreport`/`freqms`/`logiccap`), or a
+v1.8 build layered with those PRs - exposing a USB CDC console
+(`/dev/ttyACM0` on Linux). No pin configuration needed for first use - the
+firmware keeps its SPI pin map in NVS (compile-time env defaults for the
+`s3-devkit-n16-r8` board: MOSI 13, MISO 11, SCLK 12, CS 10); `spi_config`
+re-points any free GPIO.
 
 ## Typical RE workflow
 
@@ -204,6 +212,14 @@ needed for first use - the firmware keeps its SPI pin map in NVS
   scratchpad/RAM, GPIO mirror witness, scope). Every checked value is derived
   from a known write - no flake-tolerant assertions. `scripts/protocol_battery.py`
   (console 31 steps + mcp 61 steps).
+- **Firmware baseline rebased 2026-12-04**: the bench flash tree moved from a
+  hand-layered v1.8 + PR-copies build to a clone of the upstream `pioarduino`
+  branch (native #201-203 plus the owner's refined pin-release fix) carrying
+  only three small local bench patches (CH340 UART console env, XIAO
+  labeled-pad pin map, `h`/`l` -> WP-pin drive); both bench build environments
+  compile clean. The wire-level battery re-run against the owner's refactored
+  build is pending board reconnection - the 92/92 result above stands for the
+  v1.8+PRs firmware it was run on.
 
 ## Roadmap
 
@@ -219,20 +235,22 @@ needed for first use - the firmware keeps its SPI pin map in NVS
 | Tier 4 | Bidirectional I2C (ping + bench-as-slave) + `servo_set` |
 | Tier 5 | 1-Wire DS18B20 lifecycle: `onewire_ping`, `onewire_temp`, `onewire_write_spad` |
 | Tier 6 | Deterministic end-to-end verification: the 92-step protocol battery on a real two-board rig |
+| Dec 2026 | `uart_ping` (bounded burst capture + echo count), `dio_toggle` (read + invert); stdio launcher `bin/launch-bitpirate-mcp` (53 tools, 301 tests) |
 
-### Open upstream PRs (geo-tp/ESP32-Bit-Pirate)
+### Upstream firmware PRs (geo-tp/ESP32-Bit-Pirate)
 
-| PR | Fix |
-|---|---|
-| [#201](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/201) | onewire: add `xfer` command (raw 1-Wire transfer primitive) |
-| [#202](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/202) | uart: add `uread` bounded read; stop redundant UART re-init |
-| [#203](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/203) | scope/measure: bounded `wizreport`, `freqms`, `logiccap` commands for the MCP driver |
-| [#204](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/204) | hiz: actually release DIO/OneWire/UART pins on mode exit |
+| PR | Fix | Status (2026-12-04) |
+|---|---|---|
+| [#201](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/201) | onewire: add `xfer` command (raw 1-Wire transfer primitive) | merged 2026-12-01 |
+| [#202](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/202) | uart: add `uread` bounded read; stop redundant UART re-init | merged 2026-12-01 |
+| [#203](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/203) | scope/measure: bounded `wizreport`, `freqms`, `logiccap` commands for the MCP driver | merged 2026-12-01 |
+| [#204](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/204) | hiz: actually release DIO/OneWire/UART pins on mode exit | closed - integrated by the owner in refined form (`e090f22`) |
+
+No open upstream PRs remain from this project; the firmware commands above
+are part of upstream `pioarduino`.
 
 ### Next (MCP-side, small)
 
-- `dio_toggle` - invert a pin without re-driving a level.
-- `uart_ping` - timed (5 s) capture to characterize a DUT's baud/echo behavior.
 - `i2c_transfer` - bracket instruction syntax for raw I2C sequences
   (parity with `spi_transfer`).
 
