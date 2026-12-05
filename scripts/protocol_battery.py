@@ -453,11 +453,15 @@ def run_console_tier(bat: Battery, con: Console, blog: BLog) -> None:
             con.send(a)
         note = f"SDA={I2C_SDA} SCL={I2C_SCL} 100 kHz (config at mode entry)"
     else:
+        # Mode entry happened WITHOUT the walk (NVS-persisted config) — that
+        # is the expected shape, so the first cmd's False is not a failure;
+        # confirm the mode prompt instead, then force an explicit config walk.
+        mode_ok = ("Mode changed to I2C" in txt) or ("I2C>" in txt)
         ok3, txt3 = con.cmd("config", "SDA GPIO", 4)
         for a in [str(I2C_SDA), str(I2C_SCL), "100000"]:
             time.sleep(0.15)
             con.send(a)
-        ok = ok and ok3
+        ok = mode_ok and ok3
         note = f"SDA={I2C_SDA} SCL={I2C_SCL} 100 kHz (re-entry no walk; explicit config)"
     ok2, txt2 = con.wait("onfigured.", 15)
     bat.record("i2c-mode", T, ok and ok2, note, txt2[-200:])
