@@ -442,14 +442,25 @@ def run_console_tier(bat: Battery, con: Console, blog: BLog) -> None:
                if released else "no MODE=UART log: " + fresh[-120:], fresh[-300:])
 
     # ---------- I2C tier ----------
-    # A's I2C mode entry prints an interactive config prompt (unlike UART/DIO).
+    # A's I2C mode entry prints an interactive config prompt (unlike UART/DIO)
+    # on a FRESH NVS; with a persisted config re-entry returns the prompt
+    # immediately (owner refactor). Handle BOTH: walk -> answer it; no walk ->
+    # force an explicit `config` so the applied pins are deterministic.
     ok, txt = con.cmd("mode i2c", "SDA GPIO", 4)
-    for a in [str(I2C_SDA), str(I2C_SCL), "100000"]:
-        time.sleep(0.15)
-        con.send(a)
+    if ok:
+        for a in [str(I2C_SDA), str(I2C_SCL), "100000"]:
+            time.sleep(0.15)
+            con.send(a)
+        note = f"SDA={I2C_SDA} SCL={I2C_SCL} 100 kHz (config at mode entry)"
+    else:
+        ok3, txt3 = con.cmd("config", "SDA GPIO", 4)
+        for a in [str(I2C_SDA), str(I2C_SCL), "100000"]:
+            time.sleep(0.15)
+            con.send(a)
+        ok = ok and ok3
+        note = f"SDA={I2C_SDA} SCL={I2C_SCL} 100 kHz (re-entry no walk; explicit config)"
     ok2, txt2 = con.wait("onfigured.", 15)
-    bat.record("i2c-mode", T, ok and ok2,
-               f"SDA={I2C_SDA} SCL={I2C_SCL} 100 kHz (config at mode entry)", txt2[-200:])
+    bat.record("i2c-mode", T, ok and ok2, note, txt2[-200:])
 
     ok, txt = con.cmd("ping 0x50", "ACK received", 4)
     bat.record("i2c-ping", T, ok, "B I2C slave ACKed at 0x50", txt)

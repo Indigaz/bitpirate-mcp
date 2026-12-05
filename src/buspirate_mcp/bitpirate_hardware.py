@@ -1040,9 +1040,27 @@ class BitPirateHardware:
             self._send_line(str(speed))
             t += self._wait_text(I2C_MARK_CONFIGURED, 10.0)
         else:
-            # Walk skipped (re-entering a mode already configured): resync
-            # on the mode prompt and confirm the mode is live.
+            # Walk skipped: firmware re-entry returns the prompt immediately
+            # when NVS already holds an I2C config (owner refactor; the
+            # pre-refactor firmware walked on EVERY entry). The driver's pins
+            # may differ from the NVS values (e.g. measure_frequency with
+            # scl_pin=44) — force an explicit `config` walk so the applied
+            # config is deterministic (same escalation as the in-mode
+            # reconfigure path above). If the forced walk still doesn't
+            # appear, fall through to the prompt check below.
+            # NOTE: configure_uart() has the same latent skip for mismatched
+            # pins; UART NVS currently matches the driver defaults, so it is
+            # left alone until a failure proves the need.
             t += self._read_until_prompt(6.0)
+            self._send_line("config")
+            t += self._wait_text(b"SDA GPIO", 6.0)
+            if b"SDA GPIO" in t:
+                self._send_line(str(self.i2c_sda))
+                t += self._wait_text(b"SCL GPIO", 6.0)
+                self._send_line(str(self.i2c_scl))
+                t += self._wait_text(b"Frequency", 6.0)
+                self._send_line(str(speed))
+                t += self._wait_text(I2C_MARK_CONFIGURED, 10.0)
         if I2C_MARK_CONFIGURED not in t and not PROMPT_RE.search(
             t[-PROMPT_TAIL_CHARS:].decode("utf-8", "replace")
         ):
