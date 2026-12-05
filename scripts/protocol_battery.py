@@ -359,7 +359,10 @@ def run_console_tier(bat: Battery, con: Console, blog: BLog) -> None:
     # captures only B's echo-noise (the fresh-boot run showed exactly this).
     # `uread <max> <ms>` (PR #202) reads the pending buffer WITHOUT
     # discarding — deterministic capture of whatever B sent.
-    ok, txt = con.cmd("uread 256 2000", "UART READ", 8)
+    # pioarduino-HEAD contract: max_bytes 1..4096, timeout_ms 1..1000
+    # (validated in UartController::handleUread); 2000 is rejected outright.
+    # B's PONG burst (~600 ms) still fits inside the 1000 ms window.
+    ok, txt = con.cmd("uread 256 1000", "UART READ", 8)
     pong = "504F4E47" in txt.upper()   # "PONG" in the hex
     bat.record("uart-read-pong", T, ok and pong,
                f"PONG captured via uread ({txt[-80:]})" if pong
