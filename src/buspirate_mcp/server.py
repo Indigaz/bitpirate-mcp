@@ -15,7 +15,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 
-from buspirate_mcp.bitpirate_hardware import BitPirateHardware
+from buspirate_mcp.bitpirate_hardware import BitPirateHardware, _redact
 from buspirate_mcp.safety import classify_tool, SafetyTier
 from buspirate_mcp.session import SessionManager
 from buspirate_mcp import tools
@@ -965,6 +965,221 @@ TOOL_DEFINITIONS = [
         ),
         inputSchema={"type": "object", "properties": {}, "required": []},
     ),
+    # --- Radio tier: Wi-Fi / Bluetooth console surface ---------------------
+    # Plan 2026-12-05_radio-tier-design.md §3. Strings live-verified against
+    # firmware e82db2a2. Offensive/capture/identity verbs are intentionally
+    # absent (policy §1.2): deauth/flood/spam/probe/sniff/waterfall/repeater/
+    # nmap/ssh-class/bt pair/spoof/keyboard/mouse.
+    Tool(
+        name="open_wifi",
+        description=(
+            "Enter WIFI mode on the board: enables the Wi-Fi console surface "
+            "(status/scan/connect/AP/hostname/ping). Idempotent. "
+            "[allowed-write] [Duration: fast (~1 s -- mode change).]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="close_wifi",
+        description=(
+            "Tear down the Wi-Fi interface: disconnect -> ap stop -> reset -> "
+            "HIZ mode, each step tolerated. Wi-Fi has no auto-release on mode "
+            "exit, so this is the explicit cleanup. "
+            "[allowed-write] [Duration: ~5 s (4-step teardown).]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_status",
+        description=(
+            "Wi-Fi status block: IP/gateway/SSID/BSSID, RSSI/channel, crude + "
+            "wifi-layer modes, connection status. "
+            "[read-only] [Duration: ~2 s.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_scan",
+        description=(
+            "Passive Wi-Fi scan (beacon reception only -- no active probing): "
+            "SSID, security, BSSID, channel, RSSI, hidden/open/vulnerable "
+            "flags. "
+            "[read-only] [Duration: ~5 s (blocking scan).]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_connect",
+        description=(
+            "Connect the board's Wi-Fi station interface to an SSID. "
+            "APPROVAL REQUIRED: changes network state and the firmware "
+            "persists ssid+password to the board NVS on success. "
+            "[approval-write] [Duration: ~5-20 s (association or fw timeout).]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ssid": {"type": "string", "minLength": 1, "maxLength": 32,
+                         "description": "Network SSID (1-32 printable chars)"},
+                "password": {
+                    "type": "string", "minLength": 1, "maxLength": 64,
+                    "description": (
+                        "Wi-Fi password (>= 1 char; the firmware saves it to "
+                        "board NVS on success)"
+                    ),
+                },
+                "_confirmed": {"type": "boolean", "default": False,
+                               "description": "Set true to confirm execution"},
+            },
+            "required": ["ssid", "password"],
+        },
+        annotations={"destructiveHint": True, "readOnlyHint": False},
+    ),
+    Tool(
+        name="wifi_disconnect",
+        description=(
+            "Disconnect the Wi-Fi station interface (a running AP is "
+            "untouched). "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_ap_start",
+        description=(
+            "Start the board's own access point (SSID + password >= 1 char; "
+            "use a runtime throwaway password in tests). Refuses while the "
+            "STA is connected -- the firmware would block on an interactive "
+            "forwarding prompt. "
+            "[allowed-write] [Duration: ~3 s.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ssid": {"type": "string", "minLength": 1, "maxLength": 32,
+                         "description": "AP SSID; 'spam'/'stop' are reserved fw tokens"},
+                "password": {"type": "string", "minLength": 1, "maxLength": 64,
+                             "description": "AP password (>= 1 char)"},
+            },
+            "required": ["ssid", "password"],
+        },
+    ),
+    Tool(
+        name="wifi_ap_stop",
+        description=(
+            "Stop the board's access point. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_ping",
+        description=(
+            "ICMP ping from the board. Targets restricted to private/"
+            "loopback/link-local IPv4 addresses only (no DNS resolution, no "
+            "third-party infrastructure). Returns tx/rx/loss/median stats. "
+            "[read-only] [Duration: ~2-8 s.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "host": {"type": "string",
+                         "description": (
+                             "Literal IPv4 target: private (10/8, 172.16/12, "
+                             "192.168/16), loopback, or link-local only"
+                         )},
+                "count": {"type": "integer", "minimum": 1, "maximum": 10,
+                          "default": 3, "description": "Echo count (1-10)"},
+            },
+            "required": ["host"],
+        },
+    ),
+    Tool(
+        name="wifi_hostname",
+        description=(
+            "Read the saved and active Wi-Fi hostname (get-only; leaves the "
+            "setting unchanged). "
+            "[read-only] [Duration: ~3 s.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="wifi_hostname_set",
+        description=(
+            "Set the Wi-Fi hostname (1-31 ASCII letters/digits/hyphens, no "
+            "leading/trailing hyphen). The firmware applies it on next boot; "
+            "the current connection is unchanged. "
+            "[allowed-write] [Duration: ~3 s.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string",
+                         "description": "New hostname (1-31 chars)"},
+            },
+            "required": ["name"],
+        },
+    ),
+    Tool(
+        name="open_bt",
+        description=(
+            "Enter BLUETOOTH mode on the board (BLE init happens inside the "
+            "mode change). Idempotent. "
+            "[allowed-write] [Duration: ~3 s (mode change + BLE init).]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="close_bt",
+        description=(
+            "Leave BLUETOOTH mode; the firmware auto-deinits BLE on exit. "
+            "No-op when not currently in BT mode. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="bt_status",
+        description=(
+            "BLE status: mode (Not initialized/Client/Server), connection "
+            "state, MAC address. "
+            "[read-only] [Duration: ~2 s.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="bt_scan",
+        description=(
+            "BLE scan (NimBLE active scan -- standard discovery): MAC, name, "
+            "RSSI, connectability. "
+            "[read-only] [Duration: ~11 s (10 s blocking scan).]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="bt_server_start",
+        description=(
+            "Start the BLE HID advertise server (advertising lifecycle only "
+            "-- this tool never pairs or sends HID input). "
+            "[allowed-write] [Duration: ~2 s.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "default": "RIG-BLE-TEST",
+                         "description": "BLE advertise name (1-32 printable chars)"},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="bt_reset",
+        description=(
+            "Deinitialize BLE on the board. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
 ]
 
 
@@ -980,7 +1195,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             {"error": "project_path was renamed to engagement_path in v0.3; "
                       "pass engagement_path instead.", "tool": name}, indent=2))]
     tier = classify_tool(name)
-    logger.info("tool=%s tier=%s args=%s", name, tier.value, arguments)
+    # Call-log masking (plan §12.6.8): window-mask "password" argument
+    # values before they reach the log -- one redaction rule everywhere
+    # (driver-side console echoes are masked by _redact too).
+    log_args = _redact(
+        json.dumps(arguments, default=str),
+        [v for k, v in arguments.items()
+         if k == "password" and isinstance(v, str)],
+    )
+    logger.info("tool=%s tier=%s args=%s", name, tier.value, log_args)
 
     # Approval-write tools require explicit confirmation token.
     # MCP clients that respect destructiveHint will prompt the user,
@@ -1419,6 +1642,89 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 session_id=arguments["session_id"],
                 hardware=_get_hardware(),
             )
+
+        # --- Radio: Wi-Fi / Bluetooth (plan 2026-12-05_radio-tier-design) ---
+        elif name == "open_wifi":
+            hw = _get_hardware()
+            result = await tools.tool_open_wifi(hardware=hw)
+
+        elif name == "close_wifi":
+            hw = _get_hardware()
+            result = await tools.tool_close_wifi(hardware=hw)
+
+        elif name == "wifi_status":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_status(hardware=hw)
+
+        elif name == "wifi_scan":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_scan(hardware=hw)
+
+        elif name == "wifi_connect":
+            # The APPROVAL_WRITE gate above already required literal
+            # _confirmed=true and stripped the parameter from `arguments`.
+            hw = _get_hardware()
+            args = {"ssid": arguments["ssid"], "password": arguments["password"]}
+            result = await tools.tool_wifi_connect(hardware=hw, **args)
+
+        elif name == "wifi_disconnect":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_disconnect(hardware=hw)
+
+        elif name == "wifi_ap_start":
+            hw = _get_hardware()
+            args = {"ssid": arguments["ssid"], "password": arguments["password"]}
+            result = await tools.tool_wifi_ap_start(hardware=hw, **args)
+
+        elif name == "wifi_ap_stop":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_ap_stop(hardware=hw)
+
+        elif name == "wifi_ping":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_ping(
+                hardware=hw,
+                host=arguments["host"],
+                count=arguments.get("count", 3),
+            )
+
+        elif name == "wifi_hostname":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_hostname(hardware=hw)
+
+        elif name == "wifi_hostname_set":
+            hw = _get_hardware()
+            result = await tools.tool_wifi_hostname_set(
+                hardware=hw,
+                name=arguments["name"],
+            )
+
+        elif name == "open_bt":
+            hw = _get_hardware()
+            result = await tools.tool_open_bt(hardware=hw)
+
+        elif name == "close_bt":
+            hw = _get_hardware()
+            result = await tools.tool_close_bt(hardware=hw)
+
+        elif name == "bt_status":
+            hw = _get_hardware()
+            result = await tools.tool_bt_status(hardware=hw)
+
+        elif name == "bt_scan":
+            hw = _get_hardware()
+            result = await tools.tool_bt_scan(hardware=hw)
+
+        elif name == "bt_server_start":
+            hw = _get_hardware()
+            result = await tools.tool_bt_server_start(
+                hardware=hw,
+                name=arguments.get("name", "RIG-BLE-TEST"),
+            )
+
+        elif name == "bt_reset":
+            hw = _get_hardware()
+            result = await tools.tool_bt_reset(hardware=hw)
 
         else:
             result = {"error": f"Unknown tool: {name}"}

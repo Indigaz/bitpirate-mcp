@@ -1382,3 +1382,149 @@ async def tool_close_spi(
 # ---------------------------------------------------------------------------
 # (Logic analyzer tools removed -- no FALA on this board; use DIO measure)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Radio tier: Wi-Fi / Bluetooth (plan 2026-12-05_radio-tier-design.md §5.4).
+# Thin wrappers: parameterized ones catch ValueError from the driver's
+# validators -> {"ok": False, "error": ...} (§12.6.12); non-parameterized
+# ones delegate directly and let BitPirateCLIError propagate to the server
+# catch-all. Scan tools shape {"networks"/"devices", "count"} (§12.6.13);
+# everything else passes the driver dict through unchanged.
+# ---------------------------------------------------------------------------
+
+
+async def tool_open_wifi(hardware: Any) -> dict[str, Any]:
+    """Enter WIFI mode (idempotent). No open_wifi() driver method exists:
+    §3 row 1's driver call IS _ensure_wifi(); the wrapper shapes the
+    {"ok", "mode", "raw"} result (§12.6.15)."""
+    t = hardware._ensure_wifi()
+    return {"ok": True, "mode": "wifi", "raw": t.decode("utf-8", "replace")}
+
+
+async def tool_close_wifi(hardware: Any) -> dict[str, Any]:
+    """Tear down the Wi-Fi interface and return to HIZ mode. Sequence:
+    disconnect -> ap stop -> reset -> mode hiz, each step tolerated."""
+    return hardware.close_wifi()
+
+
+async def tool_wifi_status(hardware: Any) -> dict[str, Any]:
+    """Wi-Fi status block: IP/gateway/SSID/RSSI/channel, crude + wifi-layer
+    modes, connection status."""
+    return hardware.wifi_status()
+
+
+async def tool_wifi_scan(hardware: Any) -> dict[str, Any]:
+    """Passive Wi-Fi scan (beacon reception only -- no active probing)."""
+    networks = hardware.wifi_scan()
+    return {"networks": networks, "count": len(networks)}
+
+
+async def tool_wifi_connect(
+    hardware: Any,
+    ssid: str,
+    password: str,
+    _confirmed: bool = False,
+) -> dict[str, Any]:
+    """Connect the board's STA to a Wi-Fi network.
+
+    APPROVAL_WRITE: the call changes network state and the firmware
+    persists ssid+password to the board NVS on success. The _confirmed
+    parameter exists for contract symmetry only -- the server gate
+    (server.py call_tool) rejects APPROVAL_WRITE tools without literal
+    _confirmed=true and strips the parameter before dispatch, so
+    enforcement lives in the gate, not here (§12.6.12).
+    """
+    try:
+        return hardware.wifi_connect(ssid, password)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_wifi_disconnect(hardware: Any) -> dict[str, Any]:
+    """Disconnect the STA interface (AP, if running, is untouched)."""
+    return hardware.wifi_disconnect()
+
+
+async def tool_wifi_ap_start(hardware: Any, ssid: str, password: str) -> dict[str, Any]:
+    """Start the board's own access point. Refuses while STA-connected
+    (the firmware would block on an interactive forwarding prompt);
+    password must be >= 1 char and is a runtime throwaway in tests."""
+    try:
+        return hardware.wifi_ap_start(ssid, password)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_wifi_ap_stop(hardware: Any) -> dict[str, Any]:
+    """Stop the board's access point."""
+    return hardware.wifi_ap_stop()
+
+
+async def tool_wifi_ping(
+    hardware: Any,
+    host: str,
+    count: int = 3,
+) -> dict[str, Any]:
+    """ICMP ping from the board. Targets restricted to private/loopback/
+    link-local IPv4 addresses only (no DNS, no third-party infrastructure).
+    """
+    try:
+        return hardware.wifi_ping(host, count)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_wifi_hostname(hardware: Any) -> dict[str, Any]:
+    """Read the saved/active Wi-Fi hostname (get-only; leaves the setting
+    unchanged)."""
+    return hardware.wifi_hostname()
+
+
+async def tool_wifi_hostname_set(hardware: Any, name: str) -> dict[str, Any]:
+    """Set the Wi-Fi hostname (1-31 ASCII letters/digits/hyphens). The
+    firmware applies it on next boot; the current connection is unchanged."""
+    try:
+        return hardware.wifi_hostname_set(name)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_open_bt(hardware: Any) -> dict[str, Any]:
+    """Enter BLUETOOTH mode (BLE init happens inside the mode change)."""
+    result = hardware.open_bt()
+    result["mode"] = "bluetooth"
+    return result
+
+
+async def tool_close_bt(hardware: Any) -> dict[str, Any]:
+    """Leave BLUETOOTH mode; the firmware auto-deinits BLE on exit."""
+    return hardware.close_bt()
+
+
+async def tool_bt_status(hardware: Any) -> dict[str, Any]:
+    """BLE status: mode (Not initialized/Client/Server), connection, MAC."""
+    return hardware.bt_status()
+
+
+async def tool_bt_scan(hardware: Any) -> dict[str, Any]:
+    """BLE scan (NimBLE active scan -- standard discovery, 10 s blocking)."""
+    devices = hardware.bt_scan()
+    return {"devices": devices, "count": len(devices)}
+
+
+async def tool_bt_server_start(
+    hardware: Any,
+    name: str = "RIG-BLE-TEST",
+) -> dict[str, Any]:
+    """Start the BLE HID advertise server (advertising only -- this tool
+    never pairs or sends HID input)."""
+    try:
+        return hardware.bt_server_start(name)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_bt_reset(hardware: Any) -> dict[str, Any]:
+    """Deinitialize BLE (`Bluetooth: Reset complete.`)."""
+    return hardware.bt_reset()
