@@ -77,6 +77,32 @@ _TOOL_TIERS: dict[str, SafetyTier] = {
     "open_i2c_slave": SafetyTier.ALLOWED_WRITE,
     "i2c_slave_log": SafetyTier.READ_ONLY,
     "close_i2c_slave": SafetyTier.ALLOWED_WRITE,
+    # Radio (Wi-Fi / Bluetooth) -- plan 2026-12-05_radio-tier-design.md §3.
+    # Policy §1.2: offensive/capture/identity/remote-access verbs (deauth,
+    # flood, spam, spoof, sniff, probe, waterfall, repeater, nmap, ssh-class,
+    # HID injection...) are NEVER exposed as tools; tests/test_radio_tiers.py
+    # asserts their absence from every radio tool name.
+    "open_wifi": SafetyTier.ALLOWED_WRITE,
+    "close_wifi": SafetyTier.ALLOWED_WRITE,
+    "wifi_status": SafetyTier.READ_ONLY,
+    "wifi_scan": SafetyTier.READ_ONLY,
+    # APPROVAL_WRITE: carries credentials, persists them to the board's NVS,
+    # and changes network state (plan §3 row 5).
+    "wifi_connect": SafetyTier.APPROVAL_WRITE,
+    "wifi_disconnect": SafetyTier.ALLOWED_WRITE,
+    "wifi_ap_start": SafetyTier.ALLOWED_WRITE,
+    "wifi_ap_stop": SafetyTier.ALLOWED_WRITE,
+    # READ_ONLY but target-validated: private/loopback/link-local IPv4 only
+    # (plan §10 R7, consistent with spi_transfer/measure_* precedent).
+    "wifi_ping": SafetyTier.READ_ONLY,
+    "wifi_hostname": SafetyTier.READ_ONLY,
+    "wifi_hostname_set": SafetyTier.ALLOWED_WRITE,
+    "open_bt": SafetyTier.ALLOWED_WRITE,
+    "close_bt": SafetyTier.ALLOWED_WRITE,
+    "bt_status": SafetyTier.READ_ONLY,
+    "bt_scan": SafetyTier.READ_ONLY,
+    "bt_server_start": SafetyTier.ALLOWED_WRITE,
+    "bt_reset": SafetyTier.ALLOWED_WRITE,
     # Logic Analyzer (FALA)
     # (Logic analyzer tools removed -- no FALA on the ESP32-Bit-Pirate)
 }
