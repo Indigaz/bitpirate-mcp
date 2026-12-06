@@ -23,9 +23,11 @@ Tiers:
              (hardware absent), and the 12 UART/I2C/1-Wire stub tools.
   RADIO    - Wi-Fi/BLE steps (w1-w5 console-flavored, r1-r7 MCP-flavored),
              LAST so RF/BLE activity never disturbs the timing-critical
-             tiers. r4/r5 need env RIG_WIFI_SSID/RIG_WIFI_PASS at run time
-             (unset -> known-skip, never guessed); the BATTERY_LOG_A tee
-             masks TEE_SECRETS on the log side (§12.6.9).
+             tiers. r4/r5 prefer the B-AP fixture (RIGAP, credential-free,
+             rig-responder v1.23+); env RIG_WIFI_SSID/RIG_WIFI_PASS remain
+             an optional fallback; neither -> known-skip, never guessed.
+             The BATTERY_LOG_A tee masks TEE_SECRETS on the log side
+             (§12.6.9, §13.3).
 
 Usage:
   .venv/bin/python scripts/protocol_battery.py
@@ -69,6 +71,11 @@ SQUARE_NL = "53 51 55 41 52 45 0A"  # "SQUARE\n"
 STOP_NL = "53 54 4F 50 0A"      # "STOP\n"
 
 ROM_EXPECTED = "28 11 22 33 44 55 66"  # B's 1-Wire ROM (last byte = CRC, any value)
+
+# r4/r5 uplink fixture (§13.3): B hosts this softAP via the rig-responder
+# RIGAP console command (v1.23+). Distinct from r3's A-side AP SSID
+# BITPIRATE-RIG so status parsing never confuses the two.
+RIGAP_SSID = "RIG-UPLINK"
 
 # Radio-tier secret registry (plan §12.6.9): passwords that must never
 # reach a log file or record string. The radio tiers append their throwaway
@@ -1213,10 +1220,12 @@ async def run_mcp_tier(bat: Battery, blog: BLog) -> None:
                "1-wire lifecycle session closed", json.dumps(d)[:300])
 
 
-async def run_radio_mcp_tier(bat: Battery) -> None:
+async def run_radio_mcp_tier(bat: Battery, blog: BLog) -> None:
     """MCP-flavored radio tier (plan §6.2, r1-r7) through the real
-    dispatcher (server.call_tool). Board B is NOT involved. Runs LAST so
-    RF/BLE activity never disturbs the timing-critical tiers before it."""
+    dispatcher (server.call_tool). Board B participates solely for the
+    r4/r5 uplink fixture (RIGAP softAP, §13.3); all other steps are A-only.
+    Runs LAST so RF/BLE activity never disturbs the timing-critical tiers
+    before it."""
     T = "radio"
 
     # ---- r1: open_wifi + wifi_status ----
@@ -1264,18 +1273,47 @@ async def run_radio_mcp_tier(bat: Battery) -> None:
                f"stop={stopped} err={str(d.get('error') or '')[:80]}",
                _redact(json.dumps(d)[:300], TEE_SECRETS))
 
-    # ---- r4: STA connect via env credentials (§6.3; never guessed, never
-    # logged). Retries once on failure -- probe-observed association
-    # flakiness 2/5 (§12.6.9; precedent: t5 retry-once above).
-    ssid = os.environ.get("RIG_WIFI_SSID", "")
-    uplink_pw = os.environ.get("RIG_WIFI_PASS", "")
+    # ---- r4: STA connect -- B-AP fixture first, env fallback (§13.3).
+    # Ladder: (1) B hosts a throwaway-password softAP via RIGAP
+    # (rig-responder v1.23+; credential-free, deterministic, same-room);
+    # (2) env RIG_WIFI_SSID/RIG_WIFI_PASS (phase-1 behavior; never guessed,
+    # never logged); (3) known-skip when neither. Retries once on failure
+    # -- probe-observed association flakiness 2/5 (§12.6.9; precedent: t5
+    # retry-once above).
+    rigap_pw = secrets.token_urlsafe(12)
+    TEE_SECRETS.append(rigap_pw)
+    blog.write(f"RIGAP on {RIGAP_SSID} {rigap_pw}")
+    conf_rx = rf"RIGAP: on ssid={re.escape(RIGAP_SSID)} ip=(\d+\.\d+\.\d+\.\d+)"
+    conf = blog.wait_new_re(conf_rx, timeout=10.0)
+    cm = re.search(conf_rx, conf)
+    rigap_ip = cm.group(1) if cm else ""
+    rigap_started = bool(rigap_ip)  # D2: teardown keys off AP-started
+    env_ssid = os.environ.get("RIG_WIFI_SSID", "")
+    env_pass = os.environ.get("RIG_WIFI_PASS", "")
+    via = ""
+    ssid = env_ssid       # defaults = env values; B-AP branch overwrites
+    uplink_pw = env_pass  # (skip path never reads them; keeps binding total)
+    if rigap_ip:
+        via = "B-AP"
+        ssid = RIGAP_SSID
+        uplink_pw = rigap_pw
+    elif env_ssid and env_pass:
+        via = "env"
     r4_ok = False
     gateway = ""
-    if not ssid or not uplink_pw:
+    if not via:
         bat.record("r4-sta-connect", T, False,
-                   "skipped: RIG_WIFI_SSID/RIG_WIFI_PASS unset", "", known=True)
+                   "skipped: no RIGAP confirm and RIG_WIFI_SSID/RIG_WIFI_PASS unset",
+                   "", known=True)
     else:
-        TEE_SECRETS.append(uplink_pw)
+        if via == "env":
+            TEE_SECRETS.append(uplink_pw)
+        # D4 (§13.8): full teardown before the join -- session hygiene.
+        # The ghost root cause (A's ap cycle poisoning 192.168.4.0/24 when
+        # B-AP shared that subnet) is fixed structurally by rig-responder
+        # v1.24 (D5: B-AP on 192.168.5.0/24); close_wifi here is harmless
+        # hygiene and supersedes the old defensive disconnect.
+        await mcp_call("close_wifi", {})
         d = await mcp_call("wifi_connect",
                            {"ssid": ssid, "password": uplink_pw,
                             "_confirmed": True})
@@ -1286,18 +1324,21 @@ async def run_radio_mcp_tier(bat: Battery) -> None:
                                 "_confirmed": True})
         s = await mcp_call("wifi_status", {})
         st = s.get("status") or {}
-        r4_ok = d.get("ok") is True and st.get("ssid", "") == ssid
         gateway = st.get("gateway", "")
+        gw_ok = (gateway == rigap_ip) if via == "B-AP" else True  # D1
+        r4_ok = (d.get("ok") is True and st.get("ssid", "") == ssid
+                 and gw_ok)
         bat.record("r4-sta-connect", T, r4_ok,
-                   f"connected ssid={ssid} gw={gateway}" if r4_ok else
-                   f"connect={d.get('ok')} ssid_field={st.get('ssid')!r} "
+                   f"via={via} ssid={ssid} gw={gateway}" if r4_ok else
+                   f"via={via} connect={d.get('ok')} "
+                   f"ssid_field={st.get('ssid')!r} gw={gateway!r} "
                    f"err={str(d.get('error') or '')[:80]}",
                    _redact(json.dumps(d)[:300], TEE_SECRETS))
 
     # ---- r5: ping the gateway r4 saw (requires r4) ----
-    if not ssid or not uplink_pw:
+    if not via:
         bat.record("r5-ping-gateway", T, False,
-                   "skipped: r4 skipped (no env credentials)", "", known=True)
+                   "skipped: r4 skipped (no uplink source)", "", known=True)
     elif not r4_ok or not gateway:
         bat.record("r5-ping-gateway", T, False,
                    "skipped: r4 did not yield a gateway", "", known=True)
@@ -1314,6 +1355,13 @@ async def run_radio_mcp_tier(bat: Battery) -> None:
                    f"tx={d.get('tx')} rx={d.get('rx')} "
                    f"err={str(d.get('error') or '')[:100]}",
                    _redact(json.dumps(d)[:300], TEE_SECRETS))
+
+    # ---- teardown: B's RIGAP softAP off (§13.3; not a battery step).
+    # Best effort; a missed teardown self-heals via RIGAP on's idempotent
+    # restart (§13.2). D2: keys off AP-started, not r4 success.
+    if rigap_started:
+        blog.write("RIGAP off")
+        blog.wait_new_re(r"RIGAP: off", timeout=5.0)
 
     # ---- r6: BLE lifecycle -- advertise only, never pair or send HID ----
     d_open = await mcp_call("open_bt", {})
@@ -1367,7 +1415,7 @@ def main() -> int:
     server._hardware = hw
     server._hardware_port = A_PORT
     asyncio.run(run_mcp_tier(bat, blog))
-    asyncio.run(run_radio_mcp_tier(bat))
+    asyncio.run(run_radio_mcp_tier(bat, blog))
     blog.close()
     if os.environ.get("BATTERY_LOG_B"):
         with open(os.environ["BATTERY_LOG_B"], "w") as f:
