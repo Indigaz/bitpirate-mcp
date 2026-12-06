@@ -18,6 +18,7 @@ Command grammar grounded in the v1.8 source:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from glob import glob
@@ -94,6 +95,247 @@ def _parse_slave_log(t: bytes) -> list[str]:
     for _m in RE_I2C_SLAVE_REQ.finditer(t):
         entries.append("Master requested read")
     return entries
+
+# -- Radio tier: Wi-Fi / Bluetooth console surface ---------------------------
+# Plan 2026-12-05_radio-tier-design.md §5.1 values, live-verified by the
+# phase-0 probe (§12.1) against firmware e82db2a2; §12.6 additions included.
+# Type is bytes (house style + §12.6.2 tuple[bytes, ...]); timeouts are
+# probe-validated with >=2x margin (§12.4.4, §12.6.10).
+WIFI_MODE_MARK: bytes = b"Mode changed to WIFI"
+WIFI_PROMPT: bytes = b"WIFI>"
+BT_MODE_MARK: bytes = b"Mode changed to BLUETOOTH"
+BT_PROMPT: bytes = b"BLUETOOTH>"
+WIFI_STATUS_BEGIN: bytes = b"=== Wi-Fi Status ==="
+WIFI_STATUS_END: bytes = b"===================="
+SCAN_BEGIN: bytes = b"WiFi: Scanning for networks..."
+SCAN_EMPTY: bytes = b"WiFi: No networks found."
+CONNECT_OK: bytes = b"Connected successfully."
+CONNECT_FAIL: bytes = b"Connection failed."
+AP_START_OK: bytes = b"Access Point is started"
+AP_START_FAIL: bytes = b"Failed to start Access Point."
+AP_STOP_OK: bytes = b"Access Point stopped."
+AP_IP_MARK: bytes = b"Access point IP :"
+DISCONNECT_MARK: bytes = b"WiFi: Disconnected."
+WIFI_RESET_MARK: bytes = b"Interface reset. Disconnected."
+PING_NOTCONN: bytes = b"You must be connected to Wi-Fi or Ethernet"
+PING_STATS: bytes = b"ping statistics"
+PING_TX: bytes = b"packets transmitted,"
+PING_RESOLVE_FAIL: bytes = b"Failed to resolve"
+PING_SESSION_FAIL: bytes = b"Failed to create session"
+BT_STATUS_MARK: bytes = b"Bluetooth Status:"
+BT_SCAN_BEGIN: bytes = b"Bluetooth Scan: In progress for 10 sec"
+BT_SCAN_EMPTY: bytes = b"Bluetooth Scan: No devices"
+BT_SERVER_MARK: bytes = b"Starting BLE HID server as"
+BT_SERVER_ALREADY: bytes = b"Bluetooth Server: Already Started"
+BT_RESET_MARK: bytes = b"Bluetooth: Reset complete."
+BT_MODE_SERVER: bytes = b"Mode: Server"
+BT_MODE_CLIENT: bytes = b"Mode: Client"
+BT_MODE_NONE: bytes = b"Mode: Not initialized"
+# hostname flow (§12.6.4; source-verified WifiController.cpp:877-916 +
+# UserInputManager.cpp:139-153 -- empty input keeps the default, so the
+# get-only "\n" flow is wedge-safe)
+HOSTNAME_PROMPT: bytes = b"Hostname ["
+HOSTNAME_SAVED: bytes = b"Hostname saved:"
+HOSTNAME_UNCHANGED: bytes = b"Hostname unchanged."
+HOSTNAME_INVALID: bytes = b"Invalid hostname"
+# the forwarding yes/no prompt that wedges `ap` while STA-connected (§12.2)
+AP_FORWARD_PROMPT: bytes = b"Enable internet access forwarding"
+
+T_MODE_ENTER = 6.0
+T_WIFI_STATUS = 5.0
+T_WIFI_SCAN = 25.0
+T_WIFI_CONNECT = 30.0
+T_WIFI_AP = 15.0
+T_WIFI_PING_BASE = 10.0
+T_WIFI_PING_PER = 2.0
+T_BT_INIT = 10.0
+T_BT_SCAN = 25.0
+T_BT_SERVER = 10.0
+T_WIFI_HOSTNAME = 6.0
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    """Mask every >=4-char window of each secret found in *text* (§5.2 +
+    §12.4.1). The firmware console echoes input char-by-char in plaintext,
+    so a raw capture holds CUMULATIVE PREFIXES of the secret; exact
+    full-match redaction leaks them (phase-0 P5 held 12 of 13 chars).
+    Windows are replaced longest-first so partial prefixes cannot survive;
+    secrets shorter than 4 chars use exact match only. Pure: *text* is not
+    mutated (str immutability)."""
+    for secret in secrets:
+        if not secret:
+            continue
+        if len(secret) >= 4:
+            for length in range(len(secret), 3, -1):
+                for start in range(0, len(secret) - length + 1):
+                    text = text.replace(secret[start:start + length], "***")
+        else:
+            text = text.replace(secret, "***")
+    return text
+
+
+def _validate_ping_target(host: str) -> str:
+    """Restrict wifi_ping to private/loopback/link-local IPv4 (§5.2, §10
+    R7). Hostnames and public IPs are rejected -- no DNS resolution and no
+    third-party infrastructure from the tool tier."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError(
+            f"ping target must be a literal IPv4 address, got: {host!r}"
+        )
+    if addr.version != 4:
+        raise ValueError(f"ping target must be IPv4, got: {host!r}")
+    if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+        raise ValueError(
+            f"ping target must be private/loopback/link-local, got: {host!r}"
+        )
+    return host
+
+
+def _validate_hostname(name: str) -> str:
+    """Mirror the firmware hostname rule (§5.2): 1-31 ASCII letters, digits
+    or hyphens; no leading or trailing hyphen."""
+    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9\-]{0,29}[A-Za-z0-9])?", name):
+        raise ValueError(
+            "Hostname must be 1-31 ASCII letters, digits or hyphens; "
+            f"no leading or trailing hyphen, got: {name!r}"
+        )
+    return name
+
+
+def _validate_ssid(ssid: str) -> str:
+    """1-32 printable ASCII chars, no control chars (§5.2; the printable-
+    ASCII range is the console-safe superset of "printable, no \\n\\r")."""
+    if not isinstance(ssid, str) or not 1 <= len(ssid) <= 32:
+        raise ValueError(f"SSID must be 1-32 chars, got: {ssid!r}")
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in ssid):
+        raise ValueError(
+            f"SSID must be printable ASCII (no control chars), got: {ssid!r}"
+        )
+    return ssid
+
+
+def _validate_password(pw: str) -> str:
+    """0-64 printable ASCII chars, no control chars (§5.2 + §12.6.5: empty
+    stays legal HERE -- open-network attempt; wifi_connect guards it
+    separately because the firmware rejects an empty password with a usage
+    error rather than connecting)."""
+    if not isinstance(pw, str):
+        raise ValueError(f"Password must be a string, got: {type(pw).__name__}")
+    if len(pw) > 64:
+        raise ValueError(f"Password must be 0-64 chars, got {len(pw)}")
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in pw):
+        raise ValueError("Password must be printable ASCII (no control chars)")
+    return pw
+
+
+def _parse_wifi_status(text: str) -> dict:
+    """Parse the `status` block into a flat dict (§5.2 + §12.4.2).
+
+    Two `Mode` lines exist and BOTH are kept: the crude interface mode
+    (first) and the wifi-layer mode (second). AP+STA is the NORMAL connected
+    state after a plain STA connect (fw calls setModeApSta) -- it does NOT
+    mean an AP is running. AP MAC / STA MAC are anchored on the exact field
+    names (a 'MAC' substring would hit 'AP MAC' first). Whitespace-tolerant
+    `Name : value` matching; missing/garbage fields degrade to "" / None.
+    Assumes a single status block per input (the driver resets the serial
+    buffer before each exchange)."""
+    found: dict[str, str] = {}
+    for m in re.finditer(r"(?m)^([A-Za-z][A-Za-z0-9 ]*?)\s*:\s*(.*?)\s*$", text):
+        found.setdefault(m.group(1).strip(), m.group(2))
+    modes = re.findall(r"(?m)^Mode\s*:\s*(.*?)\s*$", text)
+    rssi = re.match(r"(-?\d+)", found.get("RSSI", ""))
+    chan = re.match(r"(\d+)", found.get("Channel", ""))
+    return {
+        "mode_crude": modes[0] if modes else "",
+        "ap_mac": found.get("AP MAC", ""),
+        "sta_mac": found.get("STA MAC", ""),
+        "ip": found.get("IP", ""),
+        "subnet": found.get("Subnet", ""),
+        "gateway": found.get("Gateway", ""),
+        "dns1": found.get("DNS1", ""),
+        "dns2": found.get("DNS2", ""),
+        "hostname": found.get("Hostname", ""),
+        "ssid": found.get("SSID", ""),
+        "bssid": found.get("BSSID", ""),
+        "prov_enabled": found.get("Prov enabled", "").strip().lower() == "yes",
+        "rssi": int(rssi.group(1)) if rssi else None,
+        "channel": int(chan.group(1)) if chan else None,
+        "wl_mode": modes[1] if len(modes) > 1 else "",
+        "status": found.get("Status", ""),
+    }
+
+
+def _parse_scan(text: str) -> list[dict]:
+    """Parse passive-scan rows (§5.2 + §12.1 live format incl. the
+    `[hidden]` flag tail). Non-row lines (scan banner, prompt, warnings)
+    are ignored by the anchored regex."""
+    nets: list[dict] = []
+    for m in re.finditer(
+        r"(?m)^\s*SSID: (.*?) \| Sec: (\S+) \| BSSID: (\S+) \| CH: (\d+) "
+        r"\| RSSI: (-?\d+) dBm(.*$)",
+        text,
+    ):
+        tail = m.group(6)
+        nets.append({
+            "ssid": m.group(1),
+            "sec": m.group(2),
+            "bssid": m.group(3),
+            "ch": int(m.group(4)),
+            "rssi": int(m.group(5)),
+            "open": "[open]" in tail,
+            "vulnerable": "[vulnerable]" in tail,
+            "hidden": "[hidden]" in tail,
+        })
+    return nets
+
+
+def _parse_bt_scan(text: str) -> list[dict]:
+    """Parse BLE scan rows (§5.2 + §12.6.11 indent fix; §12.1 rows are
+    two-space indented, names typically '(unknown)')."""
+    devs: list[dict] = []
+    for m in re.finditer(
+        r"(?m)^\s*([0-9A-Fa-f:]{17}) \| (.*?) \| RSSI: (-?\d+) "
+        r"\| Type: (Connectable|Non-Connectable)\s*$",
+        text,
+    ):
+        devs.append({
+            "mac": m.group(1),
+            "name": m.group(2),
+            "rssi": int(m.group(3)),
+            "type": m.group(4),
+        })
+    return devs
+
+
+def _parse_ping(text: str) -> dict:
+    """Parse the ICMP statistics report (§5.2 + §12.6.11). On a missing
+    stats line, classify the failure via the guard markers (§5.1); the
+    firmware prints both report lines together, so the caller's quiescent
+    drain guarantees the stats line is present when ok."""
+    out: dict = {
+        "ok": False, "tx": None, "rx": None, "loss_pct": None,
+        "median_ms": None, "error": "",
+    }
+    m = re.search(
+        r"(\d+) packets transmitted,\s*(\d+) received,\s*(\d+)% packet loss, "
+        r"time (\d+)\s*ms",
+        text,
+    )
+    if m:
+        out["ok"] = True
+        out["tx"] = int(m.group(1))
+        out["rx"] = int(m.group(2))
+        out["loss_pct"] = int(m.group(3))
+        out["median_ms"] = int(m.group(4))
+    else:
+        for marker in (PING_NOTCONN, PING_RESOLVE_FAIL, PING_SESSION_FAIL):
+            if marker.decode() in text:
+                out["error"] = marker.decode()
+                break
+    return out
+
 
 # -- SPI flash (v1.8 source: SpiFlashShell.cpp, UserInputManager.cpp) --
 SPI_MENU_MARK = b"=== SPI Flash Shell ==="
@@ -1233,6 +1475,337 @@ class BitPirateHardware:
             "OneWire scratchpad write failed",
             t.decode("utf-8", "replace"),
         )
+
+    # -- Radio: Wi-Fi / Bluetooth console surface ---------------------------
+    # Plan 2026-12-05_radio-tier-design.md §5.3 + §12.6 corrections. Strings
+    # live-verified by the phase-0 probe against firmware e82db2a2. Policy
+    # §1.2: offensive/capture/identity/remote-access verbs are never sent
+    # from this layer (deauth/flood/spam/probe/sniff/waterfall/repeater/
+    # nmap/ssh-class/bt pair/spoof/sniff/keyboard/mouse).
+
+    def _radio_wait(self, markers: tuple[bytes, ...], timeout: float) -> bytes:
+        """Read console until ANY marker appears; return accumulated bytes.
+
+        Same shape as _wait_text but multi-terminal and never raises: radio
+        flows have ok/fail/guard outcomes the caller inspects. Matches
+        against the FULL accumulated buffer because echo + ESC[K redraws
+        interleave markers with fragments (§12.4.6)."""
+        s = self._require_serial()
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            chunk = s.read(4096)
+            if chunk:
+                buf += chunk
+                for marker in markers:
+                    if marker in buf:
+                        return buf
+        return buf
+
+    def _radio_cmd(self, line: str, markers: tuple[bytes, ...],
+                   timeout: float) -> bytes:
+        """One radio exchange: reset buffer -> send -> wait any marker ->
+        quiescent-drain the tail (§12.6.2/§12.6.14). The reset is the
+        stale-prompt race guard; the drain consumes the trailing WebUI
+        block/prompt into `raw` and leaves the buffer clean. Never raises
+        on timeout."""
+        self._require_serial().reset_input_buffer()
+        self._send_line(line)
+        t = self._radio_wait(markers, timeout)
+        t += self._read_quiescent(1.0, 0.35)
+        return t
+
+    def _ensure_wifi(self) -> bytes:
+        """Enter WIFI mode (idempotent). Returns the mode-entry transcript
+        (b"" when already there); raises BitPirateCLIError when the mode
+        mark never appears (§12.6.3/§12.6.15)."""
+        if self._active_mode == "wifi":
+            return b""
+        t = self._set_mode("wifi")
+        if WIFI_MODE_MARK not in t:
+            self.reset_mode()
+            raise BitPirateCLIError(
+                "mode wifi did not confirm (no 'Mode changed to WIFI')",
+                t.decode("utf-8", "replace")[-2000:],
+            )
+        return t
+
+    def _ensure_bt(self) -> bytes:
+        """Enter BLUETOOTH mode (idempotent; BLE init ~1-3 s happens inside
+        the mode change, §2.1). Raises BitPirateCLIError on missing mark."""
+        if self._active_mode == "bluetooth":
+            return b""
+        t = self._set_mode("bluetooth")
+        if BT_MODE_MARK not in t:
+            self.reset_mode()
+            raise BitPirateCLIError(
+                "mode bluetooth did not confirm (no 'Mode changed to BLUETOOTH')",
+                t.decode("utf-8", "replace")[-2000:],
+            )
+        return t
+
+    def wifi_status(self) -> dict:
+        """`status` block -> flat dict (§5.2). raw is NOT redacted: status
+        output carries no secrets (the fw masks the AP password itself)."""
+        self._ensure_wifi()
+        self._require_serial().reset_input_buffer()
+        self._send_line("status")
+        t = self._read_until_prompt(T_WIFI_STATUS)
+        text = t.decode("utf-8", "replace")
+        return {
+            "ok": WIFI_STATUS_BEGIN.decode() in text,
+            "status": _parse_wifi_status(text),
+            "raw": text,
+        }
+
+    def wifi_scan(self) -> list[dict]:
+        """Passive scan rows (§2.2). The banner prints first, rows follow
+        the ~4 s blocking scan, then the prompt -- one prompt-keyed wait
+        captures the whole exchange (§12.6.14). [] on empty/timeout."""
+        self._ensure_wifi()
+        self._require_serial().reset_input_buffer()
+        self._send_line("scan")
+        t = self._read_until_prompt(T_WIFI_SCAN)
+        return _parse_scan(t.decode("utf-8", "replace"))
+
+    def wifi_connect(self, ssid: str, password: str) -> dict:
+        """STA connect (§2.2). NEVER send bare `connect` (interactive Y/n +
+        scan-selection menu trap). Empty password is rejected here: the fw
+        splits ssid/password at the LAST space and answers
+        `Usage: connect <ssid> <password>` (§12.6.5). raw is window-masked
+        (§12.4.1). Success persists creds to the board NVS -- device-side fw
+        behavior, documented §1.3/R2."""
+        _validate_ssid(ssid)
+        _validate_password(password)
+        if not password:
+            raise ValueError(
+                "password must be >= 1 char for STA connect "
+                "(firmware rejects empty passwords with a usage error)"
+            )
+        self._ensure_wifi()
+        t = self._radio_cmd(
+            f"connect {ssid} {password}", (CONNECT_OK, CONNECT_FAIL),
+            T_WIFI_CONNECT,
+        )
+        text = _redact(t.decode("utf-8", "replace"), [password])
+        return {"ok": CONNECT_OK in t, "ssid": ssid, "raw": text}
+
+    def wifi_disconnect(self) -> dict:
+        """`disconnect` -- unconditional `WiFi: Disconnected.` (§2.2)."""
+        self._ensure_wifi()
+        t = self._radio_cmd("disconnect", (DISCONNECT_MARK,), 5.0)
+        return {"ok": DISCONNECT_MARK in t}
+
+    def wifi_ap_start(self, ssid: str, password: str) -> dict:
+        """Start the board's own AP (§2.2 + guards).
+
+        - reserved first tokens `spam`/`stop` route to other firmware
+          handlers (§12.6.6) -> ValueError;
+        - empty password -> fw usage error; >= 1 enforced here (§3 row 7);
+        - STA CONNECTED -> the fw blocks on `Enable internet access
+          forwarding ? [y]:` (repeater trap, §12.2) -> refuse with
+          {"ok": False, "error": "sta-connected"};
+        - race: if neither terminal marker arrives and the forwarding prompt
+          is in the transcript, answer `n` ONCE and re-wait (§12.6.7;
+          never `y`).
+        raw is window-masked with the (throwaway in tests) password."""
+        _validate_ssid(ssid)
+        _validate_password(password)
+        if not password:
+            raise ValueError("AP password must be >= 1 char (fw rejects empty)")
+        if ssid.lower() in ("spam", "stop"):
+            raise ValueError(
+                f"ssid {ssid!r} is a reserved firmware command token "
+                "(ap spam / ap stop)"
+            )
+        self._ensure_wifi()
+        st = self.wifi_status()
+        if st["ok"] and st["status"]["status"] == "CONNECTED":
+            return {"ok": False, "error": "sta-connected", "raw": st["raw"]}
+        self._require_serial().reset_input_buffer()
+        self._send_line(f"ap {ssid} {password}")
+        t = self._radio_wait((AP_START_OK, AP_START_FAIL), T_WIFI_AP)
+        if (AP_FORWARD_PROMPT in t
+                and AP_START_OK not in t and AP_START_FAIL not in t):
+            self._send_line("n")  # unstick the wedge; NEVER 'y' (repeater)
+            t += self._radio_wait((AP_START_OK, AP_START_FAIL), T_WIFI_AP)
+        t += self._read_quiescent(1.0, 0.35)
+        text = _redact(t.decode("utf-8", "replace"), [password])
+        ok = AP_START_OK in t
+        ap_ip = ""
+        if ok:
+            idx = t.find(AP_IP_MARK)
+            if idx != -1:
+                parts = t[idx + len(AP_IP_MARK):].split()
+                ap_ip = parts[0].decode() if parts else ""
+        return {"ok": ok, "ssid": ssid, "ap_ip": ap_ip, "raw": text}
+
+    def wifi_ap_stop(self) -> dict:
+        """`ap stop` -- unconditional `Access Point stopped.` (§2.2)."""
+        self._ensure_wifi()
+        t = self._radio_cmd("ap stop", (AP_STOP_OK,), 5.0)
+        return {"ok": AP_STOP_OK in t}
+
+    def wifi_ping(self, host: str, count: int = 3) -> dict:
+        """ICMP ping (§2.2). Targets restricted to private/loopback/link-
+        local IPv4 (§10 R7). ok = stats parsed AND rx >= 1 AND tx == count
+        (the computed ok wins over _parse_ping's stats-presence flag). The
+        guard/resolve/session failure markers terminate the wait early."""
+        _validate_ping_target(host)
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or not 1 <= count <= 10):
+            raise ValueError(f"count must be 1-10, got: {count!r}")
+        self._ensure_wifi()
+        timeout = T_WIFI_PING_BASE + T_WIFI_PING_PER * count
+        t = self._radio_cmd(
+            f"ping {host} -c {count}",
+            (PING_STATS, PING_NOTCONN, PING_RESOLVE_FAIL, PING_SESSION_FAIL),
+            timeout,
+        )
+        text = t.decode("utf-8", "replace")
+        parsed = _parse_ping(text)
+        ok = bool(
+            parsed["ok"] and parsed["rx"] is not None
+            and parsed["tx"] is not None
+            and parsed["rx"] >= 1 and parsed["tx"] == count
+        )
+        return {**parsed, "ok": ok, "raw": text}
+
+    def wifi_hostname(self) -> dict:
+        """Get-only flow (§12.6.4, wedge-safe): `hostname` prints the
+        Saved/Active lines then blocks on `Hostname [<current>]: `; the
+        empty line keeps the default -> `WiFi: Hostname unchanged.` ->
+        clean return. If the prompt does not appear within 2 s the empty
+        line is sent anyway (firmware buffers it)."""
+        self._ensure_wifi()
+        self._require_serial().reset_input_buffer()
+        self._send_line("hostname")
+        t = self._radio_wait((HOSTNAME_PROMPT,), 2.0)
+        self._send_line("")
+        t += self._radio_wait(
+            (HOSTNAME_UNCHANGED, HOSTNAME_INVALID), T_WIFI_HOSTNAME
+        )
+        t += self._read_quiescent(1.0, 0.35)
+        text = t.decode("utf-8", "replace")
+        saved_m = re.search(r"(?m)^Saved hostname:\s*(.*?)\s*$", text)
+        active_m = re.search(r"(?m)^Active hostname:\s*(.*?)\s*$", text)
+        return {
+            "ok": HOSTNAME_UNCHANGED in t,
+            "saved": saved_m.group(1) if saved_m else "",
+            "active": active_m.group(1) if active_m else "",
+            "raw": text,
+        }
+
+    def wifi_hostname_set(self, name: str) -> dict:
+        """Set flow (§12.6.4): prompt -> send the validated name -> wait
+        saved/unchanged/invalid. ok = saved OR unchanged (unchanged means
+        the name already was current). The fw persists the new hostname
+        for the NEXT boot; the current connection is unchanged."""
+        _validate_hostname(name)
+        self._ensure_wifi()
+        self._require_serial().reset_input_buffer()
+        self._send_line("hostname")
+        # Proceed on prompt-wait timeout: the firmware buffers the next line.
+        t = self._radio_wait((HOSTNAME_PROMPT,), 2.0)
+        self._send_line(name)
+        t += self._radio_wait(
+            (HOSTNAME_SAVED, HOSTNAME_UNCHANGED, HOSTNAME_INVALID),
+            T_WIFI_HOSTNAME,
+        )
+        t += self._read_quiescent(1.0, 0.35)
+        text = t.decode("utf-8", "replace")
+        ok = HOSTNAME_SAVED in t or HOSTNAME_UNCHANGED in t
+        saved_name = ""
+        m = re.search(rb"Hostname saved:\s*(\S+)", t)
+        if m:
+            saved_name = m.group(1).decode()
+        return {"ok": ok, "saved_name": saved_name, "raw": text}
+
+    def close_wifi(self) -> dict:
+        """Cleanup sequence, each step tolerated (§5.3): disconnect ->
+        ap stop -> reset -> mode hiz. Wi-Fi has NO auto-release on mode
+        exit (§2.1: releaseMode hits `default: break`) so STA/AP stay
+        active until explicitly torn down. ok = ended at the HIZ prompt."""
+        self._ensure_wifi()
+        raw = b""
+        for line, marker in (
+            ("disconnect", DISCONNECT_MARK),
+            ("ap stop", AP_STOP_OK),
+            ("reset", WIFI_RESET_MARK),
+        ):
+            raw += self._radio_cmd(line, (marker,), 5.0)
+        raw += self._set_mode("hiz")
+        text = raw.decode("utf-8", "replace")
+        return {"ok": bool(PROMPT_RE.search(text)), "raw": text[-4000:]}
+
+    def open_bt(self) -> dict:
+        """Enter BLUETOOTH mode; raw = mode-entry transcript (§12.6.15)."""
+        t = self._ensure_bt()
+        return {"ok": True, "raw": t.decode("utf-8", "replace")}
+
+    def close_bt(self) -> dict:
+        """Leave BLUETOOTH mode; ensureReleased() auto-deinits BLE (§2.1).
+        No-op transcript when not currently in BT mode."""
+        t = self._set_mode("hiz") if self._active_mode == "bluetooth" else b""
+        return {"ok": True, "raw": t.decode("utf-8", "replace")}
+
+    def bt_status(self) -> dict:
+        """`status` block: Mode / Connected / MAC Address (§2.3)."""
+        self._ensure_bt()
+        t = self._radio_cmd("status", (BT_STATUS_MARK,), 5.0)
+        text = t.decode("utf-8", "replace")
+        if BT_MODE_SERVER in t:
+            mode = "Server"
+        elif BT_MODE_CLIENT in t:
+            mode = "Client"
+        elif BT_MODE_NONE in t:
+            mode = "Not initialized"
+        else:
+            mode = ""
+        mac = ""
+        m = re.search(r"MAC Address:\s*(\S+)", text)
+        if m:
+            mac = m.group(1)
+        return {
+            "ok": BT_STATUS_MARK in t,
+            "mode": mode,
+            "connected": "Connected: Yes" in text,
+            "mac": mac,
+            "raw": text,
+        }
+
+    def bt_scan(self) -> list[dict]:
+        """BLE active scan (§2.3, §1.2 note: standard discovery, policy-
+        compatible). 10 s blocking; rows print after the scan completes,
+        so the wait is prompt-keyed (§12.6.14). [] on empty/timeout --
+        an empty RF environment is tolerated (§6 R6)."""
+        self._ensure_bt()
+        self._require_serial().reset_input_buffer()
+        self._send_line("scan")
+        t = self._read_until_prompt(T_BT_SCAN)
+        return _parse_bt_scan(t.decode("utf-8", "replace"))
+
+    def bt_server_start(self, name: str = "RIG-BLE-TEST") -> dict:
+        """BLE HID advertise lifecycle (§2.3). We never pair or send HID
+        (§1.2). ok covers BOTH terminals: fresh start (BT_SERVER_MARK) and
+        already-running (BT_SERVER_ALREADY, §12.6.2)."""
+        if not isinstance(name, str) or not 1 <= len(name) <= 32:
+            raise ValueError(f"server name must be 1-32 chars, got: {name!r}")
+        if any(ord(c) < 0x20 or ord(c) > 0x7E for c in name):
+            raise ValueError("server name must be printable ASCII")
+        self._ensure_bt()
+        t = self._radio_cmd(
+            f"server {name}", (BT_SERVER_MARK, BT_SERVER_ALREADY), T_BT_SERVER
+        )
+        text = t.decode("utf-8", "replace")
+        ok = BT_SERVER_MARK in t or BT_SERVER_ALREADY in t
+        return {"ok": ok, "name": name, "raw": text}
+
+    def bt_reset(self) -> dict:
+        """BLE deinit: `Bluetooth: Reset complete.` (§2.3)."""
+        self._ensure_bt()
+        t = self._radio_cmd("reset", (BT_RESET_MARK,), 6.0)
+        return {"ok": BT_RESET_MARK in t, "raw": t.decode("utf-8", "replace")}
 
     # -- teardown --
 
