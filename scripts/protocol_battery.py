@@ -21,6 +21,11 @@ Tiers:
   MCP      - drives the real bitpirate-mcp dispatcher (server.call_tool):
              DIO (real), download-mode sequence (real DIO path), PSU tools
              (hardware absent), and the 12 UART/I2C/1-Wire stub tools.
+  RADIO    - Wi-Fi/BLE steps (w1-w5 console-flavored, r1-r7 MCP-flavored),
+             LAST so RF/BLE activity never disturbs the timing-critical
+             tiers. r4/r5 need env RIG_WIFI_SSID/RIG_WIFI_PASS at run time
+             (unset -> known-skip, never guessed); the BATTERY_LOG_A tee
+             masks TEE_SECRETS on the log side (§12.6.9).
 
 Usage:
   .venv/bin/python scripts/protocol_battery.py
@@ -31,6 +36,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -39,7 +45,9 @@ from pathlib import Path
 import serial
 
 import buspirate_mcp.server as server
-from buspirate_mcp.bitpirate_hardware import BitPirateHardware
+from buspirate_mcp.bitpirate_hardware import (
+    BitPirateHardware, _parse_scan, _redact,
+)
 
 A_PORT = "/dev/ttyACM1"
 B_PORT = "/dev/ttyACM0"
@@ -61,6 +69,12 @@ SQUARE_NL = "53 51 55 41 52 45 0A"  # "SQUARE\n"
 STOP_NL = "53 54 4F 50 0A"      # "STOP\n"
 
 ROM_EXPECTED = "28 11 22 33 44 55 66"  # B's 1-Wire ROM (last byte = CRC, any value)
+
+# Radio-tier secret registry (plan §12.6.9): passwords that must never
+# reach a log file or record string. The radio tiers append their throwaway
+# AP passwords and RIG_WIFI_PASS at run time; _TeeSerial masks its log side
+# and radio-step records pass through _redact(..., TEE_SECRETS).
+TEE_SECRETS: list[str] = []  # radio-tier secret registry (§12.6.9)
 
 
 class Console:
@@ -217,21 +231,28 @@ class BLog:
 
 
 class _TeeSerial:
-    """Diagnostic wrapper: tee a Serial's traffic to a log file (BATTERY_LOG_A)."""
+    """Diagnostic wrapper: tee a Serial's traffic to a log file (BATTERY_LOG_A).
+
+    Radio-tier addition (plan §12.6.9): the LOG side is window-masked with
+    TEE_SECRETS -- the firmware echoes input char-by-char in plaintext, so
+    an unmasked tee would capture `connect <ssid> <password>` verbatim.
+    The WIRE side stays unmasked (the firmware needs the real credential)."""
 
     def __init__(self, inner, logpath: str) -> None:
         self.inner = inner
         self.logfile = open(logpath, "ab")
 
     def write(self, data) -> int:
-        self.logfile.write(b"<< " + data)
+        masked = _redact((b"<< " + data).decode("utf-8", "replace"), TEE_SECRETS)
+        self.logfile.write(masked.encode("utf-8"))
         self.logfile.flush()
         return self.inner.write(data)
 
     def read(self, size: int = 1):
         d = self.inner.read(size)
         if d:
-            self.logfile.write(b">> " + d)
+            masked = _redact((b">> " + d).decode("utf-8", "replace"), TEE_SECRETS)
+            self.logfile.write(masked.encode("utf-8"))
             self.logfile.flush()
         return d
 
@@ -567,6 +588,108 @@ def run_console_tier(bat: Battery, con: Console, blog: BLog) -> None:
     bat.record("1wire-write-sp", T, ok,
                "write-sp passed (v1.10 s_cmd-accumulator fix)" if ok
                else "write-sp failed: " + txt[-200:], txt)
+
+
+def run_radio_console_tier(bat: Battery, con: Console) -> None:
+    """Console-flavored radio tier (plan §6.1, w1-w5). Runs after the
+    existing console tier, before con.close(); radio is LAST so RF/BLE
+    activity never disturbs the timing-critical DIO/I2C/1-Wire tiers.
+    Markers are literals on purpose: this tier independently re-verifies
+    the firmware strings the driver's marker constants depend on."""
+    T = "radio"
+
+    # ---- w1-wifi-mode: mode wifi -> status block -> mode hiz ----
+    ok_m, txt_m = con.cmd("mode wifi", "Mode changed to WIFI", 6)
+    ok_st = False
+    st_txt = ""
+    if ok_m:
+        ok_s, st_txt = con.cmd("status", "=== Wi-Fi Status ===", 6)
+        st_txt += con.drain(1.0)      # block tail lands after the begin marker
+        ok_st = ok_s and "====================" in st_txt
+    ok_hiz, hiz_txt = con.cmd("mode hiz", "Mode changed to HIZ", 6)
+    w1_ok = ok_m and ok_st and ok_hiz
+    bat.record("w1-wifi-mode", T, w1_ok,
+               "WIFI mode + status begin/end + HIZ exit" if w1_ok
+               else f"wifi={ok_m} status={ok_st} hiz={ok_hiz}",
+               _redact(txt_m + st_txt + hiz_txt, TEE_SECRETS))
+
+    # ---- w2-wifi-scan: passive scan, >=1 row (known if RF is quiet) ----
+    ok_m, txt_m = con.cmd("mode wifi", "Mode changed to WIFI", 6)
+    scan_started = False
+    txt_s = ""
+    rows = []
+    if ok_m:
+        ok_s, txt_s = con.cmd("scan", "WiFi: Scanning for networks...", 25)
+        scan_started = ok_s
+        txt_s += con.drain(6.0)       # rows print AFTER the blocking scan
+        rows = _parse_scan(txt_s)
+    hiz_txt = con.cmd("mode hiz", "Mode changed to HIZ", 6)[1]
+    raw = _redact(txt_m + txt_s + hiz_txt, TEE_SECRETS)
+    if rows:
+        bat.record("w2-wifi-scan", T, True, f"{len(rows)} network(s) parsed", raw)
+    elif scan_started:
+        bat.record("w2-wifi-scan", T, False, "no APs visible (known limitation)",
+                   raw, known=True)
+    else:
+        bat.record("w2-wifi-scan", T, False, "scan never started", raw)
+
+    # ---- w3-ap-cycle: ap start/stop + reset (throwaway password) ----
+    ap_pw = secrets.token_urlsafe(12)
+    TEE_SECRETS.append(ap_pw)
+    ok_m, txt_m = con.cmd("mode wifi", "Mode changed to WIFI", 6)
+    ap_ip = ""
+    ok_st = ok_rs = False
+    txt_x = ""
+    if ok_m:
+        # Defensive (§12.6.18): NVS creds from a prior run may have
+        # auto-associated; the disconnect marker is unconditional.
+        con.cmd("disconnect", "WiFi: Disconnected.", 5)
+        ok_s, txt_x = con.cmd(f"ap RIGTEST {ap_pw}",
+                              "Access Point is started", 15)
+        if not ok_s and "Enable internet access forwarding" in txt_x:
+            con.send("n")             # unstick the wedge; NEVER 'y' (repeater)
+            ok_s, more = con.wait("Access Point is started", 15)
+            txt_x += more
+        m = re.search(r"Access point IP\s*:\s*(\d+\.\d+\.\d+\.\d+)", txt_x)
+        ap_ip = m.group(1) if m else ""
+        ok_st, st_txt = con.cmd("ap stop", "Access Point stopped.", 5)
+        ok_rs, rs_txt = con.cmd("reset", "Interface reset. Disconnected.", 5)
+        txt_x += st_txt + rs_txt
+    ok_hiz, hiz_txt = con.cmd("mode hiz", "Mode changed to HIZ", 6)
+    w3_ok = ok_m and bool(ap_ip) and ok_st and ok_rs and ok_hiz
+    bat.record("w3-ap-cycle", T, w3_ok,
+               f"AP started ip={ap_ip}; stopped + reset ok" if w3_ok
+               else f"ap={ok_m} ip={ap_ip!r} stop={ok_st} reset={ok_rs} "
+                    f"hiz={ok_hiz}",
+               _redact(txt_m + txt_x + hiz_txt, TEE_SECRETS))
+
+    # ---- w4-bt-mode: mode bluetooth -> status -> reset -> hiz ----
+    ok_m, txt_m = con.cmd("mode bluetooth", "Mode changed to BLUETOOTH", 10)
+    ok_st = False
+    st_txt = ""
+    if ok_m:
+        ok_s, st_txt = con.cmd("status", "Bluetooth Status:", 5)
+        ok_st = ok_s
+    ok_rs, rs_txt = con.cmd("reset", "Bluetooth: Reset complete.", 6)
+    ok_hiz, hiz_txt = con.cmd("mode hiz", "Mode changed to HIZ", 6)
+    w4_ok = ok_m and ok_st and ok_rs and ok_hiz
+    bat.record("w4-bt-mode", T, w4_ok,
+               "BLUETOOTH mode + status + reset + HIZ" if w4_ok
+               else f"mode={ok_m} status={ok_st} reset={ok_rs} hiz={ok_hiz}",
+               _redact(txt_m + st_txt + rs_txt + hiz_txt, TEE_SECRETS))
+
+    # ---- w5-ping-guard: negative canary -- ping while disconnected ----
+    ok_m, txt_m = con.cmd("mode wifi", "Mode changed to WIFI", 6)
+    ok = ok_m
+    if ok_m:
+        con.cmd("disconnect", "WiFi: Disconnected.", 5)   # defensive (§12.6.18)
+        ok, txt_m = con.cmd("ping 192.168.4.1 -c 1",
+                            "You must be connected to Wi-Fi or Ethernet", 8)
+    ok_hiz, hiz_txt = con.cmd("mode hiz", "Mode changed to HIZ", 6)
+    bat.record("w5-ping-guard", T, ok,
+               "ping guard fired while disconnected (negative canary)" if ok
+               else "guard marker absent -- ping plumbing or guard changed",
+               _redact(txt_m + hiz_txt, TEE_SECRETS))
 
 
 async def run_mcp_tier(bat: Battery, blog: BLog) -> None:
@@ -1090,6 +1213,144 @@ async def run_mcp_tier(bat: Battery, blog: BLog) -> None:
                "1-wire lifecycle session closed", json.dumps(d)[:300])
 
 
+async def run_radio_mcp_tier(bat: Battery) -> None:
+    """MCP-flavored radio tier (plan §6.2, r1-r7) through the real
+    dispatcher (server.call_tool). Board B is NOT involved. Runs LAST so
+    RF/BLE activity never disturbs the timing-critical tiers before it."""
+    T = "radio"
+
+    # ---- r1: open_wifi + wifi_status ----
+    d = await mcp_call("open_wifi", {})
+    s = await mcp_call("wifi_status", {})
+    st = s.get("status") or {}
+    r1_ok = d.get("ok") is True and s.get("ok") is True and "wl_mode" in st
+    bat.record("r1-open-wifi-status", T, r1_ok,
+               f"wl_mode={st.get('wl_mode')!r} status={st.get('status')!r}"
+               if r1_ok else
+               f"open={d.get('ok')} status={s.get('ok')} "
+               f"err={str(d.get('error') or s.get('error') or '')[:100]}",
+               _redact(json.dumps(s)[:300], TEE_SECRETS))
+
+    # ---- r2: wifi_scan (>=1 network; known=True when RF is quiet) ----
+    d = await mcp_call("wifi_scan", {})
+    nets = d.get("networks")
+    if "error" in d:
+        bat.record("r2-wifi-scan", T, False, str(d["error"])[:120],
+                   _redact(json.dumps(d)[:300], TEE_SECRETS))
+    elif nets:
+        bat.record("r2-wifi-scan", T, True, f"{len(nets)} network(s) parsed",
+                   _redact(json.dumps(d)[:300], TEE_SECRETS))
+    else:
+        bat.record("r2-wifi-scan", T, False, "no APs visible (known limitation)",
+                   _redact(json.dumps(d)[:300], TEE_SECRETS), known=True)
+
+    # ---- r3: AP loopback -- throwaway password, never a user credential ----
+    await mcp_call("wifi_disconnect", {})    # defensive (§12.6.18)
+    ap_pw = secrets.token_urlsafe(12)
+    TEE_SECRETS.append(ap_pw)
+    d = await mcp_call("wifi_ap_start",
+                       {"ssid": "BITPIRATE-RIG", "password": ap_pw})
+    started = d.get("ok") is True and bool(d.get("ap_ip"))
+    s = await mcp_call("wifi_status", {})
+    wl = (s.get("status") or {}).get("wl_mode", "")
+    mode_ok = wl in ("AP", "AP+STA")
+    d2 = await mcp_call("wifi_ap_stop", {})
+    stopped = d2.get("ok") is True
+    r3_ok = started and mode_ok and stopped
+    bat.record("r3-ap-loopback", T, r3_ok,
+               f"ap_ip={d.get('ap_ip')} wl_mode={wl} stopped={stopped}"
+               if r3_ok else
+               f"started={started} ip={d.get('ap_ip')!r} wl={wl!r} "
+               f"stop={stopped} err={str(d.get('error') or '')[:80]}",
+               _redact(json.dumps(d)[:300], TEE_SECRETS))
+
+    # ---- r4: STA connect via env credentials (§6.3; never guessed, never
+    # logged). Retries once on failure -- probe-observed association
+    # flakiness 2/5 (§12.6.9; precedent: t5 retry-once above).
+    ssid = os.environ.get("RIG_WIFI_SSID", "")
+    uplink_pw = os.environ.get("RIG_WIFI_PASS", "")
+    r4_ok = False
+    gateway = ""
+    if not ssid or not uplink_pw:
+        bat.record("r4-sta-connect", T, False,
+                   "skipped: RIG_WIFI_SSID/RIG_WIFI_PASS unset", "", known=True)
+    else:
+        TEE_SECRETS.append(uplink_pw)
+        d = await mcp_call("wifi_connect",
+                           {"ssid": ssid, "password": uplink_pw,
+                            "_confirmed": True})
+        if d.get("ok") is not True:
+            await asyncio.sleep(0.5)
+            d = await mcp_call("wifi_connect",
+                               {"ssid": ssid, "password": uplink_pw,
+                                "_confirmed": True})
+        s = await mcp_call("wifi_status", {})
+        st = s.get("status") or {}
+        r4_ok = d.get("ok") is True and st.get("ssid", "") == ssid
+        gateway = st.get("gateway", "")
+        bat.record("r4-sta-connect", T, r4_ok,
+                   f"connected ssid={ssid} gw={gateway}" if r4_ok else
+                   f"connect={d.get('ok')} ssid_field={st.get('ssid')!r} "
+                   f"err={str(d.get('error') or '')[:80]}",
+                   _redact(json.dumps(d)[:300], TEE_SECRETS))
+
+    # ---- r5: ping the gateway r4 saw (requires r4) ----
+    if not ssid or not uplink_pw:
+        bat.record("r5-ping-gateway", T, False,
+                   "skipped: r4 skipped (no env credentials)", "", known=True)
+    elif not r4_ok or not gateway:
+        bat.record("r5-ping-gateway", T, False,
+                   "skipped: r4 did not yield a gateway", "", known=True)
+    else:
+        d = await mcp_call("wifi_ping", {"host": gateway, "count": 3})
+        r5_ok = (d.get("ok") is True and d.get("tx") == 3
+                 and (d.get("rx") or 0) >= 1
+                 and d.get("loss_pct") is not None
+                 and d.get("median_ms") is not None)
+        bat.record("r5-ping-gateway", T, r5_ok,
+                   f"tx={d.get('tx')} rx={d.get('rx')} "
+                   f"loss={d.get('loss_pct')}% median={d.get('median_ms')}ms"
+                   if r5_ok else
+                   f"tx={d.get('tx')} rx={d.get('rx')} "
+                   f"err={str(d.get('error') or '')[:100]}",
+                   _redact(json.dumps(d)[:300], TEE_SECRETS))
+
+    # ---- r6: BLE lifecycle -- advertise only, never pair or send HID ----
+    d_open = await mcp_call("open_bt", {})
+    s1 = await mcp_call("bt_status", {})
+    mode1 = s1.get("mode", "")
+    d_scan = await mcp_call("bt_scan", {})
+    devs = d_scan.get("devices")
+    d_srv = await mcp_call("bt_server_start", {"name": "RIG-BLE-TEST"})
+    s2 = await mcp_call("bt_status", {})
+    mode2 = s2.get("mode", "")
+    d_rst = await mcp_call("bt_reset", {})
+    d_close = await mcp_call("close_bt", {})
+    scan_n = len(devs) if isinstance(devs, list) else "?"
+    r6_ok = (d_open.get("ok") is True and mode1 == "Client"
+             and isinstance(devs, list)
+             and d_srv.get("ok") is True and mode2 == "Server"
+             and d_rst.get("ok") is True and d_close.get("ok") is True)
+    bat.record("r6-bt-lifecycle", T, r6_ok,
+               (f"mode1={mode1} scan={scan_n} mode2={mode2} reset+close ok"
+                + ("; scan empty (known note)"
+                   if isinstance(devs, list) and not devs else ""))
+               if r6_ok else
+               f"open={d_open.get('ok')} mode1={mode1} scan={scan_n} "
+               f"srv={d_srv.get('ok')} mode2={mode2} rst={d_rst.get('ok')} "
+               f"close={d_close.get('ok')}",
+               _redact(json.dumps({"open": d_open, "scan": d_scan,
+                                   "srv": d_srv, "s2": s2})[:300],
+                       TEE_SECRETS))
+
+    # ---- r7: close_wifi -- A back at HIZ> (baseline for follow-on tiers) ----
+    d = await mcp_call("close_wifi", {})
+    bat.record("r7-close-wifi", T, d.get("ok") is True,
+               "wifi torn down, A at HIZ" if d.get("ok") is True
+               else str(d.get("error") or "")[:120],
+               _redact(json.dumps(d)[:200], TEE_SECRETS))
+
+
 def main() -> int:
     bat = Battery()
     blog = BLog(B_PORT)
@@ -1097,6 +1358,7 @@ def main() -> int:
     time.sleep(0.5)
 
     run_console_tier(bat, con, blog)
+    run_radio_console_tier(bat, con)
     con.close()
 
     hw = BitPirateHardware.connect(A_PORT)
@@ -1105,6 +1367,7 @@ def main() -> int:
     server._hardware = hw
     server._hardware_port = A_PORT
     asyncio.run(run_mcp_tier(bat, blog))
+    asyncio.run(run_radio_mcp_tier(bat))
     blog.close()
     if os.environ.get("BATTERY_LOG_B"):
         with open(os.environ["BATTERY_LOG_B"], "w") as f:
