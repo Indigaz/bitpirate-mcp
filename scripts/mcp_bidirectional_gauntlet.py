@@ -3,11 +3,15 @@
 
 Drives the *real* bitpirate-mcp dispatcher (server.call_tool) against board A
 (XIAO ESP32S3 running BitPirate, /dev/ttyACM1) while board B (ESP32-S3-DevKitC-1
-running the SPI-slave responder) sits on the wired SPI link. Proves real
-bidirectional data (host -> MCP -> A -> wire -> B -> wire -> A -> MCP -> host).
+running rig-responder v1.25+) sits on the wired SPI link. B's console-activated
+SPI slave role is toggled over B's CH340 console (/dev/ttyACM0): "SPI on"
+before the A-side transfers, "SPI off" after. Proves real bidirectional data
+(host -> MCP -> A -> wire -> B -> wire -> A -> MCP -> host).
 The Phase 3/4 tools are now real cycles (the Nov-2026 stub-report steps are
-retired). Port mapping can swap after a re-plug - verify via sysfs before
-running (303a:1002 = XIAO A, 1a86:55d3 = DevKitC B).
+retired); the spi-slave v3.0 prototype firmware is retired (its always-on role
+is replaced by rig-responder's console-activated one). Port mapping can swap
+after a re-plug - verify via sysfs before running (303a:1002 = XIAO A,
+1a86:55d3 = DevKitC B).
 
 Usage:
     .venv/bin/python scripts/mcp_bidirectional_gauntlet.py
@@ -17,6 +21,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
+
+import serial
 
 import buspirate_mcp.server as server
 from buspirate_mcp.bitpirate_hardware import BitPirateHardware
@@ -24,6 +31,9 @@ from buspirate_mcp.bitpirate_hardware import BitPirateHardware
 # Board A = XIAO ESP32S3 (native USB CDC) = /dev/ttyACM1 on this box (2026-12);
 # board B = DevKitC-1 (CH340) = /dev/ttyACM0. Re-verify after any re-plug.
 A_PORT = "/dev/ttyACM1"
+# Board B console (rig-responder, CH340 UART0) = /dev/ttyACM0. Used only for
+# the "SPI on"/"SPI off" role fixture (b_cmd); B's console does not echo.
+B_PORT = "/dev/ttyACM0"
 
 # Board A SPI pin map (matches the wired link + xiao-esp32s3 env):
 #   D10=GPIO9 MOSI, D9=GPIO8 MISO, D8=GPIO7 SCK, D3=GPIO4 CS
@@ -38,12 +48,40 @@ async def call(name: str, args: dict) -> dict:
         return {"error": f"{type(exc).__name__}: {exc}", "tool": name}
 
 
+def b_cmd(bser, text: str, marker: str, timeout_s: float = 5.0) -> bool:
+    """Send a console line to board B; wait for `marker` in its output.
+
+    rig-responder's console does not echo input; confirms are plain prints.
+    Returns True when the marker appears within timeout_s. Blocking by design
+    (the gauntlet has no other concurrency); called from the async main
+    between A-side steps.
+    """
+    bser.reset_input_buffer()
+    bser.write((text + "\n").encode())
+    bser.flush()
+    end = time.monotonic() + timeout_s
+    acc = b""
+    while time.monotonic() < end:
+        chunk = bser.read(256)
+        if chunk:
+            acc += chunk
+            if marker.encode() in acc:
+                return True
+    return False
+
+
 async def main() -> int:
     hw = BitPirateHardware.connect(A_PORT)
     server._hardware = hw
     server._hardware_port = A_PORT
+    # B console fixture (opened early: any open-time line toggling lands well
+    # before the first b_cmd; B boots dormant, so nothing depends on prior
+    # role state). Closed before the summary -- a close-time reset would leave
+    # B at a fresh v1.25 boot, which is the desired end state.
+    bser = serial.Serial(B_PORT, 115200, timeout=0.2)
 
-    out: dict = {"port": A_PORT, "steps": [], "bidirectional_ok": False}
+    out: dict = {"port": A_PORT, "b_port": B_PORT, "steps": [],
+                 "bidirectional_ok": False}
 
     def record(step: str, name: str, data: dict, ok: bool, note: str = "") -> None:
         entry = {"step": step, "tool": name, "ok": ok, "note": note, "result": data}
@@ -65,6 +103,14 @@ async def main() -> int:
     record("dio-activity", "verify_connection", d,
            "activity_detected" in d,
            f"activity={d.get('activity_detected')} transitions={d.get('transitions')}")
+
+    # 2b. Activate B's SPI slave role (rig-responder v1.25 console fixture).
+    #     If this fails the SPI steps below fail individually (no cascade --
+    #     gauntlet style); the failure detail points here.
+    on_ok = b_cmd(bser, "SPI on", "SPI: on", timeout_s=8.0)
+    record("b-spi-on", "B console: SPI on", {"confirm_seen": on_ok}, on_ok,
+           "confirm 'SPI: on cs=10 sck=12 miso=13 mosi=11'" if on_ok
+           else "no 'SPI: on' confirm within 8 s")
 
     # 3. Open SPI
     d = await call("open_spi", {"engagement_name": "boardB-spi"})
@@ -113,6 +159,13 @@ async def main() -> int:
     d = await call("close_spi", {"session_id": session}) if session else {"error": "no session"}
     record("close-spi", "close_spi", d, d.get("closed") is True)
 
+    # 9b. Deactivate B's SPI role. The cycles below (uart/i2c/1wire) run
+    #     after this -- they double as the DW/mirror restore regression
+    #     (console alive, sessions open/close cleanly with the role off).
+    off_ok = b_cmd(bser, "SPI off", "SPI: off", timeout_s=5.0)
+    record("b-spi-off", "B console: SPI off", {"confirm_seen": off_ok}, off_ok,
+           "confirm 'SPI: off'" if off_ok else "no 'SPI: off' confirm within 5 s")
+
     # --- Phase 3/4 tools: real open/close cycles. The Nov-2026 version of
     #     these steps asserted the tools ERROR (they were stubs then); they
     #     are implemented now, so the gauntlet exercises them for real. ---
@@ -149,6 +202,8 @@ async def main() -> int:
     record("psu-absent", "set_voltage (_confirmed=True)", d, "error" in d,
            f"{d.get('error', 'no error')}")
 
+    bser.close()
+
     passed = sum(1 for s in out["steps"] if s["ok"])
     out["summary"] = {"passed": passed, "total": len(out["steps"]),
                       "bidirectional_ok": out["bidirectional_ok"]}
@@ -158,7 +213,7 @@ async def main() -> int:
     print(json.dumps(out["summary"], indent=2))
     with open("/home/christian/.hermes/cache/scratch/mcp_gauntlet_result.json", "w") as f:
         json.dump(out, f, indent=2)
-    return 0 if out["bidirectional_ok"] else 1
+    return 0 if (out["bidirectional_ok"] and passed == len(out["steps"])) else 1
 
 
 if __name__ == "__main__":
