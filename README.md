@@ -233,18 +233,20 @@ re-points any free GPIO.
   flash shell probe (no-chip detection), analyze short-circuit, clean shell
   exit. Reproduce: `scripts/smoke_live.py`, `scripts/smoke_live_spi.py`
   (read-only by design).
-- **Protocol battery: 104 steps** on a two-board rig (console tier 31 +
-  radio tier 12 + mcp tier 61). A second ESP32-S3 running
+- **Protocol battery: 113 steps** on a two-board rig (console tier 31 +
+  radio tier 12 + mcp tier 61 + spi tier 9). A second ESP32-S3 running
   [rig-responder](https://github.com/Indigaz/rig-responder) firmware acts as
   the target side (I2C slave + master, 1-Wire DS18B20 emulator with
-  scratchpad/RAM, UART echo/PONG responder, GPIO mirror witness, scope, and -
-  since v1.23 - a throwaway-password Wi-Fi softAP "RIGAP" bench uplink).
-  Every checked value is derived from a known write - no flake-tolerant
-  assertions. Latest run (2026-12-06): **103/103 passed + 1 known limitation**
-  (w2 scan finds no APs in the bench environment), including the r4/r5
-  uplink ladder over B's RIGAP softAP (join + gateway ping 3/3, 0% loss,
-  2 ms median). With `RIG_WIFI_SSID`/`RIG_WIFI_PASS` set, r4/r5 join a real
-  AP instead: **104/104**. The pre-radio baseline was 92/92.
+  scratchpad/RAM, UART echo/PONG responder, GPIO mirror witness, scope,
+  since v1.23 a throwaway-password Wi-Fi softAP "RIGAP" bench uplink, and -
+  since v1.25 - a console-activated SPI slave). Every checked value is
+  derived from a known write - no flake-tolerant assertions. Latest run
+  (2026-12-07): **113/113 passed, 0 known**, including the r4/r5 uplink
+  ladder over B's RIGAP softAP (join + gateway ping 3/3, 0% loss, 4 ms
+  median) and the spi tier's wire-level bidirectional RDID proof (x1-x9:
+  role fixtures, deterministic `123456` preset response, DW-restore
+  regression). With `RIG_WIFI_SSID`/`RIG_WIFI_PASS` set, r4/r5 join a real
+  AP instead. The pre-radio baseline was 92/92.
   `scripts/protocol_battery.py`.
 - **Firmware baseline**: the bench flash tree runs a clone of the upstream
   `pioarduino` branch (native #201-203 plus the owner's refined pin-release
@@ -271,6 +273,7 @@ re-points any free GPIO.
 | Dec 2026 | `uart_ping` (bounded burst capture + echo count), `dio_toggle` (read + invert); stdio launcher `bin/launch-bitpirate-mcp` |
 | Radio tier (Dec 2026) | 17 Wi-Fi/BLE tools over the firmware's console modes - zero firmware changes (70 tools, 387 tests); credential masking in call log + battery tee |
 | Radio phase 2 (Dec 2026) | credential-free r4/r5 uplink: B-AP `RIGAP` softAP ladder + `rig-responder` v1.23/v1.24 (192.168.5.0/24 subnet separation); battery grown to 104 steps |
+| SPI tier (Dec 2026) | `rig-responder` v1.25 console-activated SPI-slave role (`SPI on`/`SPI off`, RDID preset protocol, mutually exclusive with 1-Wire + mirror-in); battery spi tier x1-x9 + gauntlet B-console fixture (19 steps) |
 
 ### Upstream firmware PRs (geo-tp/ESP32-Bit-Pirate)
 
@@ -329,7 +332,7 @@ are part of upstream `pioarduino`.
   hardware, set the goals, and reviews the work.
 - **Method**: every firmware-facing string is grounded in v1.8 source; the
   whole port is test-first (387 unit tests) and verified end-to-end on a real
-  two-board rig (104-step protocol battery) before each phase ships.
+  two-board rig (113-step protocol battery) before each phase ships.
 
 ## License
 
