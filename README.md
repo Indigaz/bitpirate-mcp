@@ -6,10 +6,10 @@ An [MCP](https://modelcontextprotocol.io/) server for the
 [ESP32-Bit-Pirate](https://github.com/geo-tp/ESP32-Bit-Pirate) - an open-source,
 ESP32-S3-based clone of the Bus Pirate multibus tool. It exposes the bench's
 UART, SPI (incl. the on-device flash shell), I2C (master **and** slave),
-1-Wire, GPIO, PWM and scope/measure capabilities as MCP tools over stdio, so
-an AI agent can probe, dump and analyze firmware on a target board end-to-end:
-attach a device to the ESP32, let the agent drive the tools, and get extracted
-binaries and analysis out the other end.
+1-Wire, GPIO, PWM, scope/measure and **Wi-Fi/BLE radio** capabilities as MCP
+tools over stdio, so an AI agent can probe, dump and analyze firmware on a
+target board end-to-end: attach a device to the ESP32, let the agent drive
+the tools, and get extracted binaries and analysis out the other end.
 
 A port of [buspirate-mcp](https://github.com/mplogas/buspirate-mcp)
 (Marc Plogas, MIT) from the BusPirate 6's BPIO2 binary protocol to the
@@ -29,6 +29,7 @@ Bit-Pirate v1.8 firmware source.
 | Logic analyzer | FALA (5 tools, 75 MHz, 8 ch) | Removed - no FALA; `verify_connection` uses the DIO `measure` edge/frequency detector; `measure_pin`/`measure_frequency`/`capture` cover DIO timing |
 | Power supply | Hardware PSU (3 tools) | None on the bare devkit - tools report `psu: unavailable` gracefully |
 | Signal timing | Fast binary protocol | ~2 s per menu round-trip (firmware main-loop latency); raw dump is serial-bottlenecked (~11.5 KB/s) |
+| Radio | None | 17 Wi-Fi/BLE tools over the firmware's WIFI/BLUETOOTH console modes - scan, status, connect (approval-gated), AP role, ping, hostname, BLE scan/server |
 
 Gains: the Bit-Pirate is *stronger* for RE than the BP6 in one key respect -
 the firmware does binary analysis **on the device** (39 secret patterns, file
@@ -44,7 +45,7 @@ MCP client (Claude Code, Hermes, any MCP host)
 server.py            tool definitions + dispatch + safety tiers + session mgmt
   |
   v
-tools.py             53 tool implementations (protocol-agnostic where possible)
+tools.py             70 tool implementations (protocol-agnostic where possible)
   |
   v
 bitpirate_hardware.py  THE device layer (the only firmware-specific module)
@@ -71,7 +72,7 @@ Every command string in the driver was taken from the v1.8 firmware source -
 `SpiFlashShell.cpp`, `SpiController.cpp`, `DioController.cpp`,
 `UserInputManager.cpp`, `ActionDispatcher.cpp` - not assumed.
 
-## Tools (53)
+## Tools (70)
 
 Safety tiers: **read-only** (full autonomy), **allowed-write** (autonomous,
 logged), **approval-write** (blocks until a human confirms with
@@ -144,6 +145,30 @@ double-gated for destructive operations).
 |---|---|---|
 | `set_voltage` / `set_power` | **approval-write** | report `psu: unavailable` (no PSU on the bare devkit) |
 
+### Wi-Fi & BLE (radio tier)
+| Tool | Tier | Notes |
+|---|---|---|
+| `open_wifi` / `close_wifi` | allowed-write | WIFI-mode engage/disengage session |
+| `wifi_status` | read-only | mode, IP, MACs, connection state (parsed status block) |
+| `wifi_scan` | read-only | AP scan: SSID/RSSI/channel/auth rows |
+| `wifi_connect` | **approval-write** | join an AP - carries credentials, persists them to the board's NVS, changes network state |
+| `wifi_disconnect` | allowed-write | leave the current AP |
+| `wifi_ap_start` / `wifi_ap_stop` | allowed-write | firmware AP role (default gateway 192.168.4.1) |
+| `wifi_ping` | read-only | ICMP ping - target-validated (private/loopback/link-local IPv4 only) |
+| `wifi_hostname` / `wifi_hostname_set` | read / allowed-write | STA hostname get/set |
+| `open_bt` / `close_bt` | allowed-write | BLUETOOTH-mode session |
+| `bt_status` | read-only | controller status |
+| `bt_scan` | read-only | Bluetooth device scan (~11 s window) |
+| `bt_server_start` | allowed-write | GATT server bring-up |
+| `bt_reset` | allowed-write | controller reset |
+
+Console-driven over the firmware's existing WIFI/BLUETOOTH modes - zero
+firmware changes, zero new wires. Credential hygiene: `wifi_connect` is the
+tier's only approval-write; the call log and the battery's tee side-log mask
+every >=4-char window of any registered secret, so passwords never reach
+disk. Offensive verbs (deauth/flood/etc.) are policy-excluded and
+test-asserted.
+
 ## Install
 
 ```bash
@@ -193,33 +218,41 @@ re-points any free GPIO.
 
 ## Testing & verification
 
-- **301 unit tests**, all passing. The device layer is tested with a
+- **387 unit tests**, all passing. The device layer is tested with a
   **transcript-driven protocol mock** (`FakeSerial`): scripted firmware
   transcripts are released only after the triggering command is written,
   simulating real round-trip latency so command/response pairing cannot bleed
   across commands. The mock is a FIFO of (line → response) so repeated prompts
   (e.g. `y`/`y`) resolve in firmware order, and it accepts raw bytes for the
-  dump path.
+  dump path. Radio additions: safety-tier + policy tests for the 17 radio
+  tools and parser/validator unit tests (incl. the `wifi_ping` private-IP
+  guard).
 - **Live-verified on hardware** (ESP32-S3 devkit + Bit-Pirate v1.8, no target
   attached - no-chip paths): DIO read, edge counter, drive-HIGH/LOW
   self-test; instruction syntax `[0x9F r:3]` (floating bus, correct);
   flash shell probe (no-chip detection), analyze short-circuit, clean shell
   exit. Reproduce: `scripts/smoke_live.py`, `scripts/smoke_live_spi.py`
   (read-only by design).
-- **Protocol battery: 92/92 steps green** on a two-board rig. A second
-  ESP32-S3 running a custom `rig-responder` firmware acts as the target side
-  (SPI slave, I2C slave + master, 1-Wire DS18B20 emulator with
-  scratchpad/RAM, GPIO mirror witness, scope). Every checked value is derived
-  from a known write - no flake-tolerant assertions. `scripts/protocol_battery.py`
-  (console 31 steps + mcp 61 steps).
-- **Firmware baseline rebased 2026-12-04**: the bench flash tree moved from a
-  hand-layered v1.8 + PR-copies build to a clone of the upstream `pioarduino`
-  branch (native #201-203 plus the owner's refined pin-release fix) carrying
-  only three small local bench patches (CH340 UART console env, XIAO
-  labeled-pad pin map, `h`/`l` -> WP-pin drive); both bench build environments
-  compile clean. The wire-level battery re-run against the owner's refactored
-  build is pending board reconnection - the 92/92 result above stands for the
-  v1.8+PRs firmware it was run on.
+- **Protocol battery: 104 steps** on a two-board rig (console tier 31 +
+  radio tier 12 + mcp tier 61). A second ESP32-S3 running
+  [rig-responder](https://github.com/Indigaz/rig-responder) firmware acts as
+  the target side (I2C slave + master, 1-Wire DS18B20 emulator with
+  scratchpad/RAM, UART echo/PONG responder, GPIO mirror witness, scope, and -
+  since v1.23 - a throwaway-password Wi-Fi softAP "RIGAP" bench uplink).
+  Every checked value is derived from a known write - no flake-tolerant
+  assertions. Latest run (2026-12-06): **103/103 passed + 1 known limitation**
+  (w2 scan finds no APs in the bench environment), including the r4/r5
+  uplink ladder over B's RIGAP softAP (join + gateway ping 3/3, 0% loss,
+  2 ms median). With `RIG_WIFI_SSID`/`RIG_WIFI_PASS` set, r4/r5 join a real
+  AP instead: **104/104**. The pre-radio baseline was 92/92.
+  `scripts/protocol_battery.py`.
+- **Firmware baseline**: the bench flash tree runs a clone of the upstream
+  `pioarduino` branch (native #201-203 plus the owner's refined pin-release
+  fix) carrying only three small local bench patches (CH340 UART console env,
+  XIAO labeled-pad pin map, `h`/`l` -> WP-pin drive); both bench build
+  environments compile clean. The wire-level battery was re-run against the
+  owner's refactored build and is green (92/92 on 2026-12-05, after the
+  rig's UART wires were completed and `rig-responder` v1.22b landed).
 
 ## Roadmap
 
@@ -234,8 +267,10 @@ re-points any free GPIO.
 | Tier 3 | DIO digital + PWM: `set_pin`, `read_pin`, `pulse`, `pull_up`, `pull_down`, `pwm_set`, `pwm_stop` |
 | Tier 4 | Bidirectional I2C (ping + bench-as-slave) + `servo_set` |
 | Tier 5 | 1-Wire DS18B20 lifecycle: `onewire_ping`, `onewire_temp`, `onewire_write_spad` |
-| Tier 6 | Deterministic end-to-end verification: the 92-step protocol battery on a real two-board rig |
-| Dec 2026 | `uart_ping` (bounded burst capture + echo count), `dio_toggle` (read + invert); stdio launcher `bin/launch-bitpirate-mcp` (53 tools, 301 tests) |
+| Tier 6 | Deterministic end-to-end verification: the protocol battery on a real two-board rig |
+| Dec 2026 | `uart_ping` (bounded burst capture + echo count), `dio_toggle` (read + invert); stdio launcher `bin/launch-bitpirate-mcp` |
+| Radio tier (Dec 2026) | 17 Wi-Fi/BLE tools over the firmware's console modes - zero firmware changes (70 tools, 387 tests); credential masking in call log + battery tee |
+| Radio phase 2 (Dec 2026) | credential-free r4/r5 uplink: B-AP `RIGAP` softAP ladder + `rig-responder` v1.23/v1.24 (192.168.5.0/24 subnet separation); battery grown to 104 steps |
 
 ### Upstream firmware PRs (geo-tp/ESP32-Bit-Pirate)
 
@@ -272,8 +307,9 @@ are part of upstream `pioarduino`.
 - **`analog_read`** - ESP32-S3 ADC path (upstream firmware PR; the S3 has ADCs
   the Bit Pirate firmware doesn't use yet).
 - **`spi_flash_diff`** - compare two dumps (find what a patch changed).
-- **Bluetooth mode tools** - the firmware's S3 BT mode is unexposed; upstream
-  work, larger effort, listed for completeness.
+- **Bluetooth GATT client** - the BLE console tools shipped (scan/status/
+  server/reset); connecting to a target's GATT server and reading/writing
+  characteristics is still unexposed (upstream firmware work, larger effort).
 
 ### Packaging (carried)
 
@@ -292,8 +328,8 @@ are part of upstream `pioarduino`.
   [Christian Brooks](https://github.com/Indigaz) (Indigaz), who owns the
   hardware, set the goals, and reviews the work.
 - **Method**: every firmware-facing string is grounded in v1.8 source; the
-  whole port is test-first (301 unit tests) and verified end-to-end on a real
-  two-board rig (92/92 protocol battery) before each phase ships.
+  whole port is test-first (387 unit tests) and verified end-to-end on a real
+  two-board rig (104-step protocol battery) before each phase ships.
 
 ## License
 
