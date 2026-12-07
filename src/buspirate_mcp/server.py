@@ -111,8 +111,8 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "baud": {"type": "integer", "description": "Baud rate"},
-                "tx_pin": {"type": "integer", "description": "ESP32 GPIO for TX (e.g., 4)", "default": 4},
-                "rx_pin": {"type": "integer", "description": "ESP32 GPIO for RX (e.g., 5)", "default": 5},
+                "tx_pin": {"type": "integer", "description": "ESP32 GPIO for TX (rig default 43; falls back to the driver's configured pin)", "default": 43},
+                "rx_pin": {"type": "integer", "description": "ESP32 GPIO for RX (rig default 44; falls back to the driver's configured pin)", "default": 44},
                 "engagement_name": {"type": "string", "description": "Target device name"},
                 "engagement_path": {
                     "type": "string",
@@ -1250,8 +1250,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 hardware=hw,
                 baud=arguments["baud"],
                 pins={
-                    "tx": arguments.get("tx_pin", 4),
-                    "rx": arguments.get("rx_pin", 5),
+                    # default to the driver's configured pins so the response
+                    # always reports what the session actually uses (the old
+                    # hardcoded 4/5 mislabeled engagement metadata on this rig)
+                    "tx": arguments.get("tx_pin", hw.uart_tx),
+                    "rx": arguments.get("rx_pin", hw.uart_rx),
                 },
                 engagement_name=arguments["engagement_name"],
                 device_path=_hardware_port,
