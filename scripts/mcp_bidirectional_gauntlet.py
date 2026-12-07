@@ -2,10 +2,12 @@
 """Two-board bidirectional MCP gauntlet.
 
 Drives the *real* bitpirate-mcp dispatcher (server.call_tool) against board A
-(XIAO ESP32S3 running BitPirate, /dev/ttyACM0) while board B (ESP32-S3-DevKitC-1
+(XIAO ESP32S3 running BitPirate, /dev/ttyACM1) while board B (ESP32-S3-DevKitC-1
 running the SPI-slave responder) sits on the wired SPI link. Proves real
-bidirectional data (host -> MCP -> A -> wire -> B -> wire -> A -> MCP -> host)
-and honestly surfaces the Phase 3/4 stub tools.
+bidirectional data (host -> MCP -> A -> wire -> B -> wire -> A -> MCP -> host).
+The Phase 3/4 tools are now real cycles (the Nov-2026 stub-report steps are
+retired). Port mapping can swap after a re-plug - verify via sysfs before
+running (303a:1002 = XIAO A, 1a86:55d3 = DevKitC B).
 
 Usage:
     .venv/bin/python scripts/mcp_bidirectional_gauntlet.py
@@ -19,7 +21,9 @@ import sys
 import buspirate_mcp.server as server
 from buspirate_mcp.bitpirate_hardware import BitPirateHardware
 
-A_PORT = "/dev/ttyACM0"
+# Board A = XIAO ESP32S3 (native USB CDC) = /dev/ttyACM1 on this box (2026-12);
+# board B = DevKitC-1 (CH340) = /dev/ttyACM0. Re-verify after any re-plug.
+A_PORT = "/dev/ttyACM1"
 
 # Board A SPI pin map (matches the wired link + xiao-esp32s3 env):
 #   D10=GPIO9 MOSI, D9=GPIO8 MISO, D8=GPIO7 SCK, D3=GPIO4 CS
@@ -72,20 +76,24 @@ async def main() -> int:
     record("spi-config", "spi_config", d, d.get("configured") is True,
            f"{SPI_PINS} @2MHz")
 
-    # 5. BIDIRECTIONAL: RDID (A -> B 0x9F, B -> A 12 34 56).
-    #    [0x9F D:2 r:3] clocks exactly 4 bytes -> aligns with the ESP32
-    #    slave's 32-bit (4-byte) word transfer.
+    # 5. RDID warm-up. The ESP32 slave emits the response PRESET from the
+    #    PREVIOUS command (1-round lag), so the FIRST transfer's value is
+    #    whatever the preset chain carried in - not deterministically 123456
+    #    (phantom words while CS floats, e.g. A parked at hiz, reset the
+    #    preset to 000000). Assert 3 bytes flow; the value proof is step 6.
     d = await call("spi_transfer", {"instruction": "[0x9F D:2 r:3]"})
     rx = d.get("rx_hex", "")
-    bid = (rx == "123456")
-    out["bidirectional_ok"] = bid
-    record("bidirectional-rdid", "spi_transfer [0x9F D:2 r:3]", d, bid,
-           f"rx_hex={rx!r} (expect '123456')")
+    record("bidirectional-rdid", "spi_transfer [0x9F D:2 r:3]", d,
+           len(rx) == 6, f"rx_hex={rx!r} (3 bytes flow; value = inherited preset)")
 
-    # 6. BIDIRECTIONAL repeat: same RDID again -> reliable link.
+    # 6. BIDIRECTIONAL PROOF: same RDID again -> the response is now the
+    #    preset set by step 5's 0x9F command -> deterministically 123456.
+    #    Lag-exact wire-level proof; this gates bidirectional_ok.
     d = await call("spi_transfer", {"instruction": "[0x9F D:2 r:3]"})
+    bid = d.get("rx_hex") == "123456"
+    out["bidirectional_ok"] = bid
     record("bidirectional-rdid-repeat", "spi_transfer [0x9F D:2 r:3]", d,
-           d.get("rx_hex") == "123456", f"rx_hex={d.get('rx_hex')!r} (expect '123456')")
+           bid, f"rx_hex={d.get('rx_hex')!r} (expect '123456' - preset set by step 5)")
 
     # 7. BIDIRECTIONAL flow: a default command. NOTE: the ESP32 slave emits its
     #    response in the SAME 4-byte word it receives the command, so the
@@ -105,18 +113,29 @@ async def main() -> int:
     d = await call("close_spi", {"session_id": session}) if session else {"error": "no session"}
     record("close-spi", "close_spi", d, d.get("closed") is True)
 
-    # --- Phase 3/4 stubs (honest coverage report) ---
-    d = await call("open_uart", {"baud": 115200, "engagement_name": "stub"})
-    record("stub-uart", "open_uart", d, "error" in d,
-           f"{d.get('error', 'no error')}")
+    # --- Phase 3/4 tools: real open/close cycles. The Nov-2026 version of
+    #     these steps asserted the tools ERROR (they were stubs then); they
+    #     are implemented now, so the gauntlet exercises them for real. ---
+    d = await call("open_uart", {"baud": 115200, "engagement_name": "uart-cycle"})
+    s = d.get("session_id")
+    record("uart-open", "open_uart", d, s is not None, f"session={s}")
+    if s is not None:
+        d = await call("close_uart", {"session_id": s})
+        record("uart-close", "close_uart", d, d.get("closed") is True)
 
-    d = await call("open_i2c", {"engagement_name": "stub"})
-    record("stub-i2c", "open_i2c", d, "error" in d,
-           f"{d.get('error', 'no error')}")
+    d = await call("open_i2c", {"engagement_name": "i2c-cycle"})
+    s = d.get("session_id")
+    record("i2c-open", "open_i2c", d, s is not None, f"session={s}")
+    if s is not None:
+        d = await call("close_i2c", {"session_id": s})
+        record("i2c-close", "close_i2c", d, d.get("closed") is True)
 
-    d = await call("open_1wire", {"engagement_name": "stub"})
-    record("stub-1wire", "open_1wire", d, "error" in d,
-           f"{d.get('error', 'no error')}")
+    d = await call("open_1wire", {"engagement_name": "ow-cycle"})
+    s = d.get("session_id")
+    record("1wire-open", "open_1wire", d, s is not None, f"session={s}")
+    if s is not None:
+        d = await call("close_1wire", {"session_id": s})
+        record("1wire-close", "close_1wire", d, d.get("closed") is True)
 
     # 10. Safety gate: APPROVAL_WRITE tools require _confirmed
     d = await call("set_voltage", {"voltage_v": 3.3, "current_limit_ma": 100})
