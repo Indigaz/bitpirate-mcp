@@ -1399,6 +1399,115 @@ async def run_radio_mcp_tier(bat: Battery, blog: BLog) -> None:
                _redact(json.dumps(d)[:200], TEE_SECRETS))
 
 
+async def run_spi_tier(bat: Battery, blog: BLog) -> None:
+    """SPI slave tier (plan 2026-12-06_spi-tier-design §3, x1-x9) through the
+    real dispatcher. Board B participates via its rig-responder v1.25
+    console-activated SPI slave role ("SPI on"/"SPI off" BLog fixtures). Runs
+    LAST: role activity never disturbs the timing-critical tiers before it
+    (radio-last doctrine); A arrives at HIZ (r7) and leaves at HIZ (x9's
+    close), B leaves with the role off + DW/mirror restored. x9's onewire
+    presence is the DW-restore regression (the role window suspends B's
+    1-Wire ISR + mirror-in). No credentials in this tier -> no TEE_SECRETS
+    involvement (plan §3.2)."""
+    T = "spi"
+    SPI_PINS = {"mosi": 9, "miso": 8, "sclk": 7, "cs": 4}  # A-side GPIOs
+
+    # ---- x1: activate B's SPI role (console fixture) ----
+    blog.write("SPI on")
+    conf = blog.wait_new_re(r"SPI: on cs=10 sck=12 miso=13 mosi=11", timeout=8.0)
+    x1_ok = "SPI: on cs=10" in conf
+    bat.record("x1-spi-on", T, x1_ok,
+               "confirm seen (cs=10 sck=12 miso=13 mosi=11)" if x1_ok
+               else f"no confirm within 8s; tail={conf[-80:]!r}",
+               conf[-200:])
+    if not x1_ok:
+        # Cascade rule (§3.2): x2..x9 each record failed with the cascade
+        # note; teardown is best effort and unrecorded.
+        for step in ("x2-open-spi", "x3-spi-config", "x4-rdid-flow",
+                     "x5-rdid-bidir", "x6-alt-flow", "x7-close-spi",
+                     "x8-spi-off", "x9-dw-regression"):
+            bat.record(step, T, False, "cascaded: x1 SPI-on confirm missing", "")
+        blog.write("SPI off")
+        blog.wait_new("SPI: off", timeout=3.0)
+        return
+
+    # ---- x2: open_spi (A master side) ----
+    d = await mcp_call("open_spi", {"engagement_name": "battery-spi"})
+    sid = d.get("session_id")
+    x2_ok = sid is not None
+    bat.record("x2-open-spi", T, x2_ok,
+               f"session {sid}" if x2_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x3: spi_config (A pin map + 2 MHz) ----
+    d = await mcp_call("spi_config", {**SPI_PINS, "freq_mhz": 2})
+    x3_ok = d.get("configured") is True
+    bat.record("x3-spi-config", T, x3_ok,
+               f"{SPI_PINS} @2MHz" if x3_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x4: RDID flow. First transfer under the v1.25 role: the response
+    # value is the preset seeded at role-arm time (RDID default) -- assert
+    # 3 bytes flow; the deterministic value proof is x5. ----
+    d = await mcp_call("spi_transfer", {"instruction": "[0x9F D:2 r:3]"})
+    x4_ok = len(d.get("rx_hex", "")) == 6
+    bat.record("x4-rdid-flow", T, x4_ok,
+               f"rx_hex={d.get('rx_hex')!r} (3 bytes flow; value = inherited preset)"
+               if x4_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x5: THE deterministic bidirectional proof -- x4's 0x9F harvest set
+    # the preset -> exact '123456' (1-round lag, gauntlet-verified). ----
+    d = await mcp_call("spi_transfer", {"instruction": "[0x9F D:2 r:3]"})
+    x5_ok = d.get("rx_hex") == "123456"
+    bat.record("x5-rdid-bidir", T, x5_ok,
+               f"rx_hex={d.get('rx_hex')!r} (expect '123456' - preset set by x4)"
+               if x5_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x6: alternate command flow (lag note: value = x5's preset) ----
+    d = await mcp_call("spi_transfer", {"instruction": "[0xAB D:2 r:3]"})
+    x6_ok = len(d.get("rx_hex", "")) == 6
+    bat.record("x6-alt-flow", T, x6_ok,
+               f"rx_hex={d.get('rx_hex')!r} (3 bytes flow; 1-round lag)"
+               if x6_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x7: close_spi ----
+    d = await mcp_call("close_spi", {"session_id": sid} if sid else {})
+    x7_ok = d.get("closed") is True
+    bat.record("x7-close-spi", T, x7_ok,
+               "closed" if x7_ok else str(d.get("error", ""))[:120],
+               json.dumps(d)[:300])
+
+    # ---- x8: deactivate B's SPI role (console fixture) ----
+    blog.write("SPI off")
+    conf = blog.wait_new_re(r"SPI: off", timeout=5.0)
+    x8_ok = "SPI: off" in conf
+    bat.record("x8-spi-off", T, x8_ok,
+               "role teardown confirm seen" if x8_ok
+               else f"no confirm within 5s; tail={conf[-80:]!r}",
+               conf[-200:])
+
+    # ---- x9: DW-restore regression -- presence after the role window proves
+    # B's 1-Wire ISR came back (mirrors t1/t2's call shape; the combined raw
+    # follows the r6 multi-call precedent). ----
+    d_open = await mcp_call("open_1wire", {"engagement_name": "battery-spi-dw-check"})
+    sid2 = d_open.get("session_id")
+    d_ping = await mcp_call("onewire_ping", {"session_id": sid2 or "stub"})
+    ping = d_ping.get("present") is True
+    d_close = await mcp_call("close_1wire", {"session_id": sid2 or "stub"})
+    closed = d_close.get("closed") is True
+    x9_ok = bool(sid2) and ping and closed
+    bat.record("x9-dw-regression", T, x9_ok,
+               f"session {sid2} presence={ping} closed={closed}"
+               if x9_ok else
+               f"session={sid2!r} presence={ping} closed={closed} "
+               f"err={str(d_close.get('error', ''))[:80]}",
+               json.dumps({"open": d_open, "ping": d_ping,
+                           "close": d_close})[:300])
+
+
 def main() -> int:
     bat = Battery()
     blog = BLog(B_PORT)
@@ -1416,6 +1525,7 @@ def main() -> int:
     server._hardware_port = A_PORT
     asyncio.run(run_mcp_tier(bat, blog))
     asyncio.run(run_radio_mcp_tier(bat, blog))
+    asyncio.run(run_spi_tier(bat, blog))
     blog.close()
     if os.environ.get("BATTERY_LOG_B"):
         with open(os.environ["BATTERY_LOG_B"], "w") as f:
