@@ -138,7 +138,7 @@ d.text((70, 178), "Agent-driven multibus bench for the ESP32-Bit-Pirate", font=f
 d.text((70, 216), "UART · SPI · I²C · 1-Wire · DIO · PWM · Wi-Fi/BLE · on-device flash RE", font=f_sub, fill=GREY)
 
 # ---- badges ---- (row must end <= ~1050: the board starts at x=1060)
-badges = ["70 MCP tools", "On-device flash analysis", "104-step battery", "MIT"]
+badges = ["70 MCP tools", "On-device flash analysis", "113-step battery", "MIT"]
 bx = 70
 for b in badges:
     tw = d.textlength(b, font=f_badge)
