@@ -101,6 +101,13 @@ for (rx, ry) in [(1410, 250), (1410, 275), (1410, 300)]:
 d.ellipse([1170, 190, 1184, 204], fill=TEAL)
 d.ellipse([1170, 216, 1184, 230], fill=(80, 95, 110))
 
+# Wi-Fi glyph (radio tier, v1.24-era): dot + 3 arcs in the free pocket
+# above the crystal (x 1410-1472, y 195-221), clear of pads (y<=150)
+wx, wy = 1441, 187
+d.ellipse([wx - 3, wy - 3, wx + 3, wy + 3], fill=TEAL)
+for r in (9, 16, 23):
+    d.arc([wx - r, wy - r, wx + r, wy + r], start=225, end=315, fill=TEAL, width=3)
+
 # silkscreen (kept clear of the chip: chip left edge x=1230, top y=175)
 d.text([bx0 + 14, by0 + 64], "BIT PIRATE", font=f_silk, fill=(190, 210, 198))
 d.text([bx0 + 14, by1 - 44], "XIAO ESP32S3", font=f_silk, fill=(190, 210, 198))
@@ -110,13 +117,14 @@ for px, py in [(1100, 140), (1180, 140), (1420, 140), (1450, 350), (1180, 350)]:
     mx = (px + cx0) // 2
     d.line([(px, py), (mx, py), (mx, 255), (cx0, 255)], fill=PCB_TRACE, width=2)
 
-# ---- dotted connector: text block -> board (label right-aligned clear of board) ----
+# ---- dotted connector: text block -> board (label BELOW the line now, so
+# the protocol subtitle can grow to Wi-Fi/BLE; right-aligned clear of board) ----
 d.line([(880, 250), (1054, 250)], fill=(70, 84, 105), width=2)
 for x in range(880, 1054, 16):
     d.rectangle([x, 248, x + 8, 252], fill=(70, 84, 105))
 ct = "USB CDC · 115200 baud"
 ctw = d.textlength(ct, font=f_conn)
-d.text((1050 - ctw, 214), ct, font=f_conn, fill=GREY_DIM)
+d.text((1050 - ctw, 258), ct, font=f_conn, fill=GREY_DIM)
 
 # ---- title block ----
 t1 = "Bit Pirate "
@@ -127,10 +135,10 @@ x += d.textlength(t1, font=f_title)
 d.text((x, 66), t2, font=f_title, fill=TEAL)
 
 d.text((70, 178), "Agent-driven multibus bench for the ESP32-Bit-Pirate", font=f_sub, fill=GREY)
-d.text((70, 216), "UART · SPI · I²C · 1-Wire · DIO · PWM · on-device flash RE", font=f_sub, fill=GREY)
+d.text((70, 216), "UART · SPI · I²C · 1-Wire · DIO · PWM · Wi-Fi/BLE · on-device flash RE", font=f_sub, fill=GREY)
 
-# ---- badges ----
-badges = ["51 MCP tools", "On-device flash analysis", "92/92 protocol battery", "MIT"]
+# ---- badges ---- (row must end <= ~1050: the board starts at x=1060)
+badges = ["70 MCP tools", "On-device flash analysis", "104-step battery", "MIT"]
 bx = 70
 for b in badges:
     tw = d.textlength(b, font=f_badge)
