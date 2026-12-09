@@ -234,12 +234,14 @@ def _script_window(fake: FakeSerial, frame_text: str) -> None:
     fake.expect("", frame_text.encode() + b"Stopped by user.\r\nINFRARED> ")
 
 
-FRAME_NEC_65 = ("Infrared signal received:\r\n  Protocol: NEC\r\n"
-                "  Device: 0x24\r\n  SubDev: 0\r\n  Command: 65\r\n"
-                "  Bits: 32\r\n  Raw code: 0x45\r\n")
-FRAME_NEC_66 = ("Infrared signal received:\r\n  Protocol: NEC\r\n"
-                "  Device: 0x24\r\n  SubDev: 0\r\n  Command: 66\r\n"
-                "  Bits: 32\r\n  Raw code: 0x46\r\n")
+# Real firmware decode-block shape: padded labels, decimal Device, hex Raw code
+# (InfraredController.cpp; v1.8 prints the first four lines only).
+FRAME_NEC_65 = ("Infrared signal received:\r\n  Protocol : NEC\r\n"
+                "  Device   : 36\r\n  SubDev   : 0\r\n  Command  : 65\r\n"
+                "  Bits     : 32\r\n  Raw code : 0x45\r\n")
+FRAME_NEC_66 = ("Infrared signal received:\r\n  Protocol : NEC\r\n"
+                "  Device   : 36\r\n  SubDev   : 0\r\n  Command  : 66\r\n"
+                "  Bits     : 32\r\n  Raw code : 0x46\r\n")
 
 
 def test_ir_capture_read_fallback_accumulates(monkeypatch):
@@ -257,14 +259,14 @@ def test_ir_capture_read_fallback_accumulates(monkeypatch):
     f = out1["frames"][0]
     assert f["index"] == 0
     assert f["protocol"] == "NEC"
-    assert f["address"] == 0x24
+    assert f["address"] == 36  # decimal device string, hex-aware int()
     assert f["subaddress"] == 0
     assert f["command"] == 65
     assert f["value"] == 0x45
     assert f["timestamp_ms"] is None  # receive blocks carry no timestamps
     assert f["repeat"] is False
     assert f["truncated"] is False
-    assert f["raw_fields"] == {"address": "0x24", "subaddress": "0",
+    assert f["raw_fields"] == {"address": "36", "subaddress": "0",
                                "command": "65", "bits": "32",
                                "raw_code": "0x45"}
 
