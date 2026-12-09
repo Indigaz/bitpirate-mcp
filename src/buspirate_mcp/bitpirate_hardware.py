@@ -55,6 +55,47 @@ ERROR_MARKERS: tuple[bytes, ...] = (
     b"protected",
 )
 
+# Firmware-capability detection (2026-12-09): optional console roots the MCP may use
+# that post-date the official v1.8 release. Detection is in-band: the firmware's own
+# "Unknown command" response (every v1.8 controller prints it for unknown roots) marks
+# a root missing; results cache per session in BitPirateHardware._fw_missing.
+FW_UNKNOWN_MARK: bytes = b"Unknown command"
+
+# Roots whose absence is a firmware-version fact (not a user error). On v1.8 all are
+# dispatched by their mode's controller -> "Unknown command. Available X commands:"
+# EXCEPT `uread`, which v1.8's autoCorrectRoot rewrites to `read` (unique score-1
+# match) -- see FW_UART_TRAP_MARK below.
+FW_OPTIONAL_ROOTS: frozenset[str] = frozenset({
+    "uread", "xfer", "wizreport", "freqms", "logiccap",
+    "recvarm", "recvread", "recvstop",
+})
+
+# Per-root guidance appended to FirmwareCapabilityError messages (fixed strings).
+FW_CAP_GUIDANCE: dict[str, str] = {
+    "uread": ("bounded UART reads (uread) landed upstream after the v1.8 release "
+              "(PR #202, merged 2026-12-01); flash a post-v1.8 build"),
+    "xfer": ("raw 1-Wire transfer (xfer) landed upstream after the v1.8 release "
+             "(PR #201, merged 2026-12-01); flash a post-v1.8 build"),
+    "wizreport": ("bounded pin analysis (wizreport) landed upstream after the v1.8 "
+                  "release (PR #203, merged 2026-12-01); flash a post-v1.8 build"),
+    "freqms": ("bounded I2C frequency measurement (freqms) landed upstream after the "
+               "v1.8 release (PR #203, merged 2026-12-01); flash a post-v1.8 build"),
+    "logiccap": ("logic waveform capture (logiccap) landed upstream after the v1.8 "
+                 "release (PR #203, merged 2026-12-01); flash a post-v1.8 build"),
+    "recvarm": ("background IR capture (recvarm/recvread/recvstop) exists only in bench "
+                "firmware 70eb3ed7+ (not upstream); flash the bench fork build"),
+    "recvread": ("background IR capture (recvarm/recvread/recvstop) exists only in bench "
+                 "firmware 70eb3ed7+ (not upstream); flash the bench fork build"),
+    "recvstop": ("background IR capture (recvarm/recvread/recvstop) exists only in bench "
+                 "firmware 70eb3ed7+ (not upstream); flash the bench fork build"),
+}
+
+# v1.8 autocorrect trap for `uread`: the unknown root is rewritten to `read`, whose
+# UART-mode handler streams until ENTER and FLUSHES RX. The stream banner is a positive
+# marker; one ENTER recovers the console deterministically ("Stopped by user." tail).
+FW_UART_TRAP_MARK: bytes = b"UART Read: Streaming"
+FW_UART_TRAP_EXIT: bytes = b"UART Read: Stopped by user."
+
 RE_DIO_READ: re.Pattern = re.compile(rb"GPIO (\d+) = ([01]) \((?:HIGH|LOW)\)")
 RE_MEASURE_RISING: re.Pattern = re.compile(rb"Rising edges:\s+(\d+)")
 RE_MEASURE_FALLING: re.Pattern = re.compile(rb"Falling edges:\s+(\d+)")
@@ -398,6 +439,19 @@ class BitPirateCLIError(RuntimeError):
         self.transcript = transcript
 
 
+class FirmwareCapabilityError(BitPirateCLIError):
+    """The connected firmware does not implement an optional command a tool needs.
+
+    Subclass of BitPirateCLIError so existing handlers keep working; carries the
+    missing root and fixed guidance text for actionable errors.
+    """
+
+    def __init__(self, command: str, guidance: str, transcript: str = "") -> None:
+        super().__init__(f"Firmware lacks '{command}' - {guidance}", transcript)
+        self.command: str = command
+        self.guidance: str = guidance
+
+
 class BitPirateHardware:
     """Wraps a single ESP32-Bit-Pirate console connection.
 
@@ -427,6 +481,14 @@ class BitPirateHardware:
         self.uart_rx: int = uart_rx
         self.uart_tx: int = uart_tx
         self.uart_baud: int = uart_baud
+        # Firmware-capability cache (roots the firmware answered "Unknown command"
+        # for; populated in-band on first use, fast-fails later calls, per session).
+        self._fw_missing: set[str] = set()
+        # IR capture mode: None = unprobed, "bench" = recvarm task armed,
+        # "fallback" = blocking-receive windows (firmware lacks recvarm).
+        self._ir_cap_mode: str | None = None
+        self._ir_fallback_armed: bool = False
+        self._ir_fallback_frames: list[dict] = []
 
     # -- lifecycle --
 
@@ -532,6 +594,21 @@ class BitPirateHardware:
         self._send_line(text)
         t = self._read_until_prompt(timeout)
         decoded = t.decode("utf-8", "replace")
+        parts = text.split()
+        root = parts[0] if parts else ""
+        if root in FW_OPTIONAL_ROOTS and FW_UNKNOWN_MARK in t:
+            self._fw_missing.add(root)
+            raise FirmwareCapabilityError(root, FW_CAP_GUIDANCE[root], decoded)
+        if root == "uread" and FW_UART_TRAP_MARK in t:
+            # v1.8 autocorrected `uread` -> interactive `read` streamer (flushed
+            # RX, parked mid-stream). ENTER exits it deterministically; recover
+            # the console, then report the capability gap.
+            self._fw_missing.add("uread")
+            self._send_line("")
+            t += self._wait_text(FW_UART_TRAP_EXIT, 5.0)
+            t += self._read_until_prompt(2.0)
+            raise FirmwareCapabilityError(
+                "uread", FW_CAP_GUIDANCE["uread"], t.decode("utf-8", "replace"))
         for marker in ERROR_MARKERS:
             if marker in t:
                 raise BitPirateCLIError(
@@ -777,6 +854,8 @@ class BitPirateHardware:
         guess) via the bounded `wizreport <gpio> [ms]` command."""
         self._validate_pin(pin)
         dur = max(100, min(int(duration_ms), 8000))
+        if "wizreport" in self._fw_missing:
+            raise FirmwareCapabilityError("wizreport", FW_CAP_GUIDANCE["wizreport"])
         t = self._util(f"wizreport {pin} {dur}", timeout=(dur / 1000.0) + 6.0)
         txt = t.decode("utf-8", "replace")
         top = RE_WIZ_TOP.search(t)
@@ -802,6 +881,8 @@ class BitPirateHardware:
         self._validate_pin(pin)
         n = max(8, min(int(samples), 1024))
         d = max(1, min(int(delay_us), 10000))
+        if "logiccap" in self._fw_missing:
+            raise FirmwareCapabilityError("logiccap", FW_CAP_GUIDANCE["logiccap"])
         t = self._util(f"logiccap {pin} {n} {d}", timeout=8.0)
         m = RE_LOGICCAP.search(t)
         if not m:
@@ -829,6 +910,8 @@ class BitPirateHardware:
         to a pin carrying an external clock), then restore the prior SCL pin.
         """
         dur = max(50, min(int(duration_ms), 10000))
+        if "freqms" in self._fw_missing:
+            raise FirmwareCapabilityError("freqms", FW_CAP_GUIDANCE["freqms"])
         prev_scl = self.i2c_scl
         try:
             if scl_pin is not None:
@@ -1211,6 +1294,8 @@ class BitPirateHardware:
         skips ensureConfigured(): a reconfigure (_serial->end()) would
         flush the RX buffer and drop the very bytes being read.
         """
+        if "uread" in self._fw_missing:
+            raise FirmwareCapabilityError("uread", FW_CAP_GUIDANCE["uread"])
         self._ensure_uart()
         t = self._cmd("uread 256 150", timeout=5.0)
         m = UART_RE_READ.search(t)
@@ -1413,6 +1498,8 @@ class BitPirateHardware:
         for b in write_data:
             if not isinstance(b, int) or isinstance(b, bool) or not 0 <= b <= 0xFF:
                 raise ValueError(f"write_data bytes must be ints 0-255, got: {b!r}")
+        if "xfer" in self._fw_missing:
+            raise FirmwareCapabilityError("xfer", FW_CAP_GUIDANCE["xfer"])
         self._ensure_1wire()
         hex_part = " ".join(f"0x{b:02X}" for b in write_data)
         cmd = f"xfer {read_bytes}" + (f" {hex_part}" if hex_part else "")
@@ -2371,17 +2458,38 @@ class BitPirateHardware:
 
     def ir_capture_start(self) -> dict:
         """Arm the background IR capture task (recvarm). Idempotent: an
-        already-armed capture reports ok with already_armed=True."""
+        already-armed capture reports ok with already_armed=True.
+
+        Firmware without recvarm (official v1.8) switches the session to the
+        blocking-receive fallback: ir_capture_read then decodes inside short
+        monitor windows instead of a background task (see IR_FALLBACK_NOTE).
+        """
+        if self._ir_cap_mode == "fallback":
+            self._ir_fallback_armed = True
+            self._ir_fallback_frames = []
+            return {"ok": True, "armed": False, "already_armed": False,
+                    "rx_gpio": None, "fallback": "blocking-receive",
+                    "note": IR_FALLBACK_NOTE, "raw": ""}
         self._ensure_infrared()
         t = self._radio_cmd(
             "recvarm",
-            (IR_CAPTURE_ARMED, IR_CAPTURE_ALREADY, b"no RX pin"),
+            (IR_CAPTURE_ARMED, IR_CAPTURE_ALREADY, b"no RX pin", FW_UNKNOWN_MARK),
             T_IR_CAPTURE,
         )
         text = t.decode("utf-8", "replace")
+        if FW_UNKNOWN_MARK in t:
+            self._fw_missing.update(("recvarm", "recvread", "recvstop"))
+            self._ir_cap_mode = "fallback"
+            self._ir_fallback_armed = True
+            self._ir_fallback_frames = []
+            return {"ok": True, "armed": False, "already_armed": False,
+                    "rx_gpio": None, "fallback": "blocking-receive",
+                    "note": IR_FALLBACK_NOTE, "raw": text}
         armed = IR_CAPTURE_ARMED in t
         already = IR_CAPTURE_ALREADY in t
         m = re.search(r"armed on GPIO (\d+)", text)
+        if armed or already:
+            self._ir_cap_mode = "bench"
         return {"ok": armed or already, "armed": armed,
                 "already_armed": already,
                 "rx_gpio": int(m.group(1)) if m else None, "raw": text}
@@ -2391,11 +2499,24 @@ class BitPirateHardware:
 
         Frame shape (firmware 70eb3ed7): `#N <proto> addr=<d> sub=<s>
         cmd=<f> val=0x<HEX> t=<ms>` with optional [REPEAT]/[TRUNC] flags.
+
+        Fallback mode (firmware without recvarm): one blocking-receive monitor
+        window per call, frames accumulated session-wide.
         """
+        if self._ir_cap_mode == "fallback":
+            return self._ir_capture_read_fallback()
         self._ensure_infrared()
-        t = self._radio_cmd("recvread", (IR_CAPTURE_COUNT, IR_CAPTURE_NOT_ARMED),
+        t = self._radio_cmd("recvread", (IR_CAPTURE_COUNT, IR_CAPTURE_NOT_ARMED,
+                                         FW_UNKNOWN_MARK),
                             T_IR_CAPTURE)
         text = t.decode("utf-8", "replace")
+        if FW_UNKNOWN_MARK in t:
+            self._fw_missing.update(("recvarm", "recvread", "recvstop"))
+            self._ir_cap_mode = "fallback"
+            return {"ok": False, "error": "not-armed",
+                    "note": "recvarm missing on this firmware; call "
+                            "ir_capture_start (fallback mode)",
+                    "raw": text}
         if IR_CAPTURE_NOT_ARMED in t:
             # NOTE: IR_CAPTURE_COUNT (b"INFRARED Capture:") is a prefix of
             # the not-armed message, so the not-armed check must come first
@@ -2406,12 +2527,65 @@ class BitPirateHardware:
         parsed["reported_count"] = int(m.group(1)) if m else None
         return {"ok": True, **parsed, "raw": text}
 
-    def ir_capture_stop(self) -> dict:
-        """Stop the background capture (recvstop) and report the count."""
+    def _ir_capture_read_fallback(self) -> dict:
+        """One blocking-receive decode window; frames accumulate session-wide.
+
+        Mirrors ir_receive's monitor flow (decode prompt -> 'y' -> waiting
+        mark -> window -> ENTER stop). Decoded blocks are normalized onto the
+        recvread frame shape and appended to self._ir_fallback_frames; the
+        full accumulated list is returned on every read.
+        """
+        if not self._ir_fallback_armed:
+            return {"ok": False, "error": "not-armed",
+                    "fallback": "blocking-receive", "raw": ""}
         self._ensure_infrared()
-        t = self._radio_cmd("recvstop", (IR_CAPTURE_STOPPED, IR_CAPTURE_NOT_ARMED),
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("receive")
+        t1 = self._wait_text(IR_DECODE_PROMPT, 5.0)
+        self._send_line("y")
+        t2 = self._wait_text(IR_WAITING_MARK, 4.0)  # best effort
+        time.sleep(T_IR_FALLBACK_WINDOW)
+        self._send_line("")  # ENTER exits the monitor
+        t3 = self._read_until_prompt(T_IR_MONITOR_BASE + T_IR_FALLBACK_WINDOW)
+        buf = t1 + t2 + t3  # decodes may land in any part
+        text = buf.decode("utf-8", "replace")
+        frames = parse_ir_receive(text)
+        base = len(self._ir_fallback_frames)
+        for i, f in enumerate(frames):
+            self._ir_fallback_frames.append(
+                _normalize_ir_fallback_frame(f, base + i))
+        return {"ok": True, "fallback": "blocking-receive",
+                "frames": self._ir_fallback_frames,
+                "count": len(self._ir_fallback_frames),
+                "reported_count": len(self._ir_fallback_frames),
+                "window_s": T_IR_FALLBACK_WINDOW, "note": IR_FALLBACK_NOTE,
+                "raw": text[-4000:]}
+
+    def ir_capture_stop(self) -> dict:
+        """Stop the background capture (recvstop) and report the count.
+
+        Fallback mode: ends the fallback session, reports the accumulated
+        count and drops the frames (mirrors recvstop semantics).
+        """
+        if self._ir_cap_mode == "fallback":
+            if not self._ir_fallback_armed:
+                return {"ok": False, "error": "not-armed",
+                        "fallback": "blocking-receive", "raw": ""}
+            count = len(self._ir_fallback_frames)
+            self._ir_fallback_armed = False
+            self._ir_fallback_frames = []
+            return {"ok": True, "count": count,
+                    "fallback": "blocking-receive", "raw": ""}
+        self._ensure_infrared()
+        t = self._radio_cmd("recvstop", (IR_CAPTURE_STOPPED, IR_CAPTURE_NOT_ARMED,
+                                         FW_UNKNOWN_MARK),
                             T_IR_CAPTURE)
         text = t.decode("utf-8", "replace")
+        if FW_UNKNOWN_MARK in t:
+            self._fw_missing.update(("recvarm", "recvread", "recvstop"))
+            return {"ok": False, "error": "not-armed",
+                    "note": "recvstop missing on this firmware", "raw": text}
         ok = IR_CAPTURE_STOPPED in t
         m = re.search(r"stopped\. (\d+) frame", text)
         return {"ok": ok, "count": int(m.group(1)) if m else None, "raw": text}
@@ -2588,6 +2762,11 @@ T_IR_CONFIG = 12.0
 T_IR_SEND = 8.0
 T_IR_CAPTURE = 6.0
 T_IR_MONITOR_BASE = 8.0
+T_IR_FALLBACK_WINDOW: float = 2.0  # blocking-receive decode window per fallback read
+IR_FALLBACK_NOTE: str = (
+    "firmware lacks recvarm (background IR capture); frames are decoded inside "
+    "per-read blocking-receive windows - signals arriving between windows are missed"
+)
 T_UART_CONFIG = 30.0
 T_I2C_CONFIG = 20.0
 T_I2C_READ = 6.0
@@ -2875,3 +3054,36 @@ def parse_ir_receive(text: str) -> list[dict]:
         d["repeat"] = bool(re.search(r"Repeat:\s*yes", blk, re.I))
         frames.append(d)
     return frames
+
+
+def _normalize_ir_fallback_frame(f: dict, index: int) -> dict:
+    """Map a parse_ir_receive decode block onto the recvread frame shape.
+
+    Best effort: numeric fields are int()-converted (hex-aware); anything
+    unconvertible becomes None and the original strings ride along in
+    raw_fields. Used by the blocking-receive IR capture fallback only.
+    """
+    def num(v: object) -> int | None:
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        try:
+            return int(str(v), 0)
+        except ValueError:
+            try:
+                return int(str(v))
+            except ValueError:
+                return None
+
+    return {"index": index,
+            "protocol": f.get("protocol"),
+            "address": num(f.get("address")),
+            "subaddress": num(f.get("subaddress")),
+            "command": num(f.get("command")),
+            "value": num(f.get("raw_code")),
+            "timestamp_ms": None,
+            "repeat": bool(f.get("repeat")),
+            "truncated": False,
+            "raw_fields": {k: f[k] for k in ("address", "subaddress", "command",
+                                             "bits", "raw_code") if k in f}}
