@@ -6,10 +6,11 @@ An [MCP](https://modelcontextprotocol.io/) server for the
 [ESP32-Bit-Pirate](https://github.com/geo-tp/ESP32-Bit-Pirate) - an open-source,
 ESP32-S3-based clone of the Bus Pirate multibus tool. It exposes the bench's
 UART, SPI (incl. the on-device flash shell), I2C (master **and** slave),
-1-Wire, GPIO, PWM, scope/measure and **Wi-Fi/BLE radio** capabilities as MCP
-tools over stdio, so an AI agent can probe, dump and analyze firmware on a
-target board end-to-end: attach a device to the ESP32, let the agent drive
-the tools, and get extracted binaries and analysis out the other end.
+1-Wire, GPIO, PWM, scope/measure, **Wi-Fi/BLE radio** and **Cardputer-Adv
+peripherals** (IR, LoRa, GNSS, IMU) capabilities as MCP tools over stdio, so
+an AI agent can probe, dump and analyze firmware on a target board
+end-to-end: attach a device to the ESP32, let the agent drive the tools, and
+get extracted binaries and analysis out the other end.
 
 A port of [buspirate-mcp](https://github.com/mplogas/buspirate-mcp)
 (Marc Plogas, MIT) from the BusPirate 6's BPIO2 binary protocol to the
@@ -30,6 +31,7 @@ Bit-Pirate v1.8 firmware source.
 | Power supply | Hardware PSU (3 tools) | None on the bare devkit - tools report `psu: unavailable` gracefully |
 | Signal timing | Fast binary protocol | ~2 s per menu round-trip (firmware main-loop latency); raw dump is serial-bottlenecked (~11.5 KB/s) |
 | Radio | None | 17 Wi-Fi/BLE tools over the firmware's WIFI/BLUETOOTH console modes - scan, status, connect (approval-gated), AP role, ping, hostname, BLE scan/server |
+| Cardputer peripherals | None | 20 tools for the M5Stack Cardputer-Adv add-on board - IR tx/rx + background capture, LoRa SX1262, GNSS ATGM336H (NMEA), BMI270 IMU; both emissions approval-gated |
 
 Gains: the Bit-Pirate is *stronger* for RE than the BP6 in one key respect -
 the firmware does binary analysis **on the device** (39 secret patterns, file
@@ -45,7 +47,7 @@ MCP client (Claude Code, Hermes, any MCP host)
 server.py            tool definitions + dispatch + safety tiers + session mgmt
   |
   v
-tools.py             70 tool implementations (protocol-agnostic where possible)
+tools.py             90 tool implementations (protocol-agnostic where possible)
   |
   v
 bitpirate_hardware.py  THE device layer (the only firmware-specific module)
@@ -72,7 +74,7 @@ Every command string in the driver was taken from the v1.8 firmware source -
 `SpiFlashShell.cpp`, `SpiController.cpp`, `DioController.cpp`,
 `UserInputManager.cpp`, `ActionDispatcher.cpp` - not assumed.
 
-## Tools (70)
+## Tools (90)
 
 Safety tiers: **read-only** (full autonomy), **allowed-write** (autonomous,
 logged), **approval-write** (blocks until a human confirms with
@@ -169,6 +171,36 @@ every >=4-char window of any registered secret, so passwords never reach
 disk. Offensive verbs (deauth/flood/etc.) are policy-excluded and
 test-asserted.
 
+### Cardputer peripherals (IR · LoRa · GNSS · IMU)
+| Tool | Tier | Notes |
+|---|---|---|
+| `lora_status` | read-only | radio state + profile (freq/BW/SF/CR/power), SPI/pin map |
+| `lora_setfreq` | allowed-write | center frequency, validated + persisted (860.0-930.0 MHz cap band) |
+| `lora_rssi` | read-only | passive RSSI monitor over a sampling window (avg/min/max dBm) |
+| `lora_cad` | read-only | passive channel-activity detection (Checks/Detected) |
+| `lora_scan` | read-only | passive RSSI scan across a frequency window with dwell |
+| `lora_receive` | read-only | passive packet capture (Packets/Errors over duration) |
+| `lora_config` | allowed-write | SX1262 pin-map (re)configuration; unset pins keep firmware defaults |
+| `lora_send` | **approval-write** | LoRa TX (ASCII 1-64 chars) - RF emission, requires `_confirmed: true` |
+| `gnss_open` / `gnss_close` | allowed-write | UART session for the ATGM336H-6N (RX 13 / TX 15, 115200); close releases the pins |
+| `gnss_read` | read-only | sniff + parse the NMEA stream: fix, lat/lon, sats, HDOP, antenna status |
+| `ir_config` | allowed-write | IR TX/RX pin (re)configuration (defaults TX=44 onboard emitter, RX=1) |
+| `ir_setprotocol` | allowed-write | protocol by name ('nec1', ...) or menu number |
+| `ir_send` | **approval-write** | IR TX (3 repeats) - emission, requires `_confirmed: true` |
+| `ir_receive` | read-only | one-shot decode monitor over duration (protocol/device/command) |
+| `ir_capture_start` / `ir_capture_stop` | allowed-write | arm/stop the **background capture task** (non-blocking, idempotent) |
+| `ir_capture_read` | read-only | read captured frames without stopping the capture |
+| `ir_close` | allowed-write | leave INFRARED mode, release the IR pins |
+| `imu_read` | read-only | BMI270 over the cap I2C bus (SDA=8/SCL=9): WHO_AM_I default, any register read |
+
+Console-driven over the firmware's existing modes; the background-capture
+tools ride the fork's `recvarm`/`recvread`/`recvstop` FreeRTOS task (bench
+patch, `Indigaz/ESP32-Bit-Pirate@pioarduino`). Emission verbs the firmware
+knows but must never become tools (`jam`, `spam`, `cw`/`ear`, `waterfall`,
+`replay`, `record`/`load`, `devicebgone`, `meshtastic`, `remote`) are
+asserted absent by `tests/test_cardputer_tiers.py`; the `_confirmed` gate
+parameter is stripped from `arguments` after the approval check.
+
 ## Install
 
 ```bash
@@ -218,7 +250,7 @@ re-points any free GPIO.
 
 ## Testing & verification
 
-- **387 unit tests**, all passing. The device layer is tested with a
+- **420 unit tests**, all passing. The device layer is tested with a
   **transcript-driven protocol mock** (`FakeSerial`): scripted firmware
   transcripts are released only after the triggering command is written,
   simulating real round-trip latency so command/response pairing cannot bleed
@@ -226,35 +258,46 @@ re-points any free GPIO.
   (e.g. `y`/`y`) resolve in firmware order, and it accepts raw bytes for the
   dump path. Radio additions: safety-tier + policy tests for the 17 radio
   tools and parser/validator unit tests (incl. the `wifi_ping` private-IP
-  guard).
+  guard). Cardputer additions: parser unit tests (LoRa status/profile, NMEA
+  sentences, IR frames, BMI270 WHO_AM_I) and safety-tier/policy tests for
+  the 20 peripherals tools (incl. the emission-verb absence assertion).
 - **Live-verified on hardware** (ESP32-S3 devkit + Bit-Pirate v1.8, no target
   attached - no-chip paths): DIO read, edge counter, drive-HIGH/LOW
   self-test; instruction syntax `[0x9F r:3]` (floating bus, correct);
   flash shell probe (no-chip detection), analyze short-circuit, clean shell
   exit. Reproduce: `scripts/smoke_live.py`, `scripts/smoke_live_spi.py`
   (read-only by design).
-- **Protocol battery: 113 steps** on a two-board rig (console tier 31 +
-  radio tier 12 + mcp tier 61 + spi tier 9). A second ESP32-S3 running
+- **Protocol battery: 130 steps** (console tier 31 + radio tier 12 + mcp
+  tier 61 + spi tier 9 on the two-board rig, plus the cardputer tier 17).
+  A second ESP32-S3 running
   [rig-responder](https://github.com/Indigaz/rig-responder) firmware acts as
   the target side (I2C slave + master, 1-Wire DS18B20 emulator with
   scratchpad/RAM, UART echo/PONG responder, GPIO mirror witness, scope,
   since v1.23 a throwaway-password Wi-Fi softAP "RIGAP" bench uplink, and -
   since v1.25 - a console-activated SPI slave). Every checked value is
-  derived from a known write - no flake-tolerant assertions. Latest run
+  derived from a known write - no flake-tolerant assertions. Rig runs
   (2026-12-07): **113/113 passed, 0 known**, including the r4/r5 uplink
   ladder over B's RIGAP softAP (join + gateway ping 3/3, 0% loss, 4 ms
   median) and the spi tier's wire-level bidirectional RDID proof (x1-x9:
   role fixtures, deterministic `123456` preset response, DW-restore
-  regression). With `RIG_WIFI_SSID`/`RIG_WIFI_PASS` set, r4/r5 join a real
-  AP instead. The pre-radio baseline was 92/92.
+  regression). Cardputer run (2026-12-09): **17/17 passed, 0 known** on a
+  real M5Stack Cardputer-Adv - I2C scan (ES8311/TCA8418/PI4IOE/BMI270),
+  GNSS fix (lat/lon/sats/HDOP), LoRa status/RSSI/CAD/scan/send, IR send +
+  3-frame loopback capture, I2S tone play, teardown to `HIZ>`;
+  `--tiers cardputer` runs the tier standalone, pinned by USB by-id serial
+  so the rig ports are never touched. With `RIG_WIFI_SSID`/`RIG_WIFI_PASS`
+  set, r4/r5 join a real AP instead. The pre-radio baseline was 92/92.
   `scripts/protocol_battery.py`.
 - **Firmware baseline**: the bench flash tree runs a clone of the upstream
   `pioarduino` branch (native #201-203 plus the owner's refined pin-release
-  fix) carrying only three small local bench patches (CH340 UART console env,
-  XIAO labeled-pad pin map, `h`/`l` -> WP-pin drive); both bench build
-  environments compile clean. The wire-level battery was re-run against the
-  owner's refactored build and is green (92/92 on 2026-12-05, after the
-  rig's UART wires were completed and `rig-responder` v1.22b landed).
+  fix) carrying five small local bench patches (CH340 UART console env,
+  XIAO labeled-pad pin map, `h`/`l` -> WP-pin drive, 3 s timed terminal
+  selection for headless boots, background IR capture
+  `recvarm`/`recvread`/`recvstop`); both bench build environments compile
+  clean and the fork branch is pushed (`Indigaz/ESP32-Bit-Pirate`). The
+  wire-level battery was re-run against the owner's refactored build and is
+  green (92/92 on 2026-12-05, after the rig's UART wires were completed and
+  `rig-responder` v1.22b landed).
 
 ## Roadmap
 
@@ -274,6 +317,7 @@ re-points any free GPIO.
 | Radio tier (Dec 2026) | 17 Wi-Fi/BLE tools over the firmware's console modes - zero firmware changes (70 tools, 387 tests); credential masking in call log + battery tee |
 | Radio phase 2 (Dec 2026) | credential-free r4/r5 uplink: B-AP `RIGAP` softAP ladder + `rig-responder` v1.23/v1.24 (192.168.5.0/24 subnet separation); battery grown to 104 steps |
 | SPI tier (Dec 2026) | `rig-responder` v1.25 console-activated SPI-slave role (`SPI on`/`SPI off`, RDID preset protocol, mutually exclusive with 1-Wire + mirror-in); battery spi tier x1-x9 + gauntlet B-console fixture (19 steps) |
+| Cardputer tier (Dec 2026) | 20 peripherals tools for the M5Stack Cardputer-Adv - IR (incl. background capture via fork bench patch), LoRa SX1262, GNSS ATGM336H, BMI270 IMU (90 tools, 420 tests); `lora_send`/`ir_send` approval-gated; battery cardputer tier c1-c16: 17/17 on hardware 2026-12-09 (130 steps total) |
 
 ### Upstream firmware PRs (geo-tp/ESP32-Bit-Pirate)
 
@@ -331,8 +375,9 @@ are part of upstream `pioarduino`.
   [Christian Brooks](https://github.com/Indigaz) (Indigaz), who owns the
   hardware, set the goals, and reviews the work.
 - **Method**: every firmware-facing string is grounded in v1.8 source; the
-  whole port is test-first (387 unit tests) and verified end-to-end on a real
-  two-board rig (113-step protocol battery) before each phase ships.
+  whole port is test-first (420 unit tests) and verified end-to-end on a real
+  two-board rig + Cardputer-Adv (130-step protocol battery) before each
+  phase ships.
 
 ## License
 
