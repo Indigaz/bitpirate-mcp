@@ -28,13 +28,23 @@ Tiers:
              an optional fallback; neither -> known-skip, never guessed.
              The BATTERY_LOG_A tee masks TEE_SECRETS on the log side
              (§12.6.9, §13.3).
+  CARDPUTER - M5Stack Cardputer-Adv + Cap LoRa-1262/GNSS bench board
+              (c1-c16): I2C cap bus, BMI270, GNSS NMEA, LoRa, IR
+              emitter->receiver loopback, I2S speaker -- all through the
+              real MCP call_tool path (c15 is raw console: no MCP i2s
+              tool). Self-contained: pins the board by USB serial
+              (D885ACA3D684) and builds its own hardware instance, so it
+              runs standalone while the rig tiers need board B.
 
 Usage:
-  .venv/bin/python scripts/protocol_battery.py
+  .venv/bin/python scripts/protocol_battery.py                 # all tiers
+  .venv/bin/python scripts/protocol_battery.py --tiers cardputer
+  BATTERY_TIERS=cardputer .venv/bin/python scripts/protocol_battery.py
 """
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import os
 import re
@@ -1508,28 +1518,282 @@ async def run_spi_tier(bat: Battery, blog: BLog) -> None:
                            "close": d_close})[:300])
 
 
-def main() -> int:
-    bat = Battery()
-    blog = BLog(B_PORT)
-    con = Console(A_PORT)
-    time.sleep(0.5)
+# ---------------------------------------------------------------------------
+# CARDPUTER tier -- M5Stack Cardputer-Adv + Cap LoRa-1262/GNSS bench board
+# (plan 2026-12-07_cardputer-peripheral-tier-design.md §8, steps c1-c16).
+# Self-contained: pins the Cardputer by its USB serial (D885ACA3D684), builds
+# its own BitPirateHardware with cap pins, swaps server._hardware for the
+# tier, restores afterwards. All steps go through the real MCP call_tool path
+# (deviation: c15 i2s has no MCP tool -> raw-console step, documented in §12).
+# ---------------------------------------------------------------------------
+CARDPUTER_BY_ID_GLOB = "/dev/serial/by-id/*D885ACA3D684*"
+CARDPUTER_I2C_EXPECTED = {0x18, 0x34, 0x43, 0x69}  # ES8311/TCA8418/PI4IOE/BMI270
 
-    run_console_tier(bat, con, blog)
-    run_radio_console_tier(bat, con)
-    con.close()
 
-    hw = BitPirateHardware.connect(A_PORT)
-    if os.environ.get("BATTERY_LOG_A"):
-        hw.serial = _TeeSerial(hw.serial, os.environ["BATTERY_LOG_A"])
+def _find_cardputer_port() -> str | None:
+    hits = sorted(glob.glob(CARDPUTER_BY_ID_GLOB))
+    return os.path.realpath(hits[0]) if hits else None
+
+
+async def run_cardputer_tier(bat: Battery) -> None:
+    T = "cardputer"
+    port = _find_cardputer_port()
+    if port is None:
+        bat.record("c0-cardputer-present", T, False,
+                   "Cardputer-Adv (D885ACA3D684) not on USB -- tier skipped",
+                   known=True)
+        return
+
+    saved_hw = server._hardware
+    saved_port = getattr(server, "_hardware_port", None)
+    hw = BitPirateHardware.connect(
+        port, i2c_sda=8, i2c_scl=9, i2c_speed=100000,
+        uart_rx=13, uart_tx=15, uart_baud=115200)
     server._hardware = hw
-    server._hardware_port = A_PORT
-    asyncio.run(run_mcp_tier(bat, blog))
-    asyncio.run(run_radio_mcp_tier(bat, blog))
-    asyncio.run(run_spi_tier(bat, blog))
-    blog.close()
-    if os.environ.get("BATTERY_LOG_B"):
-        with open(os.environ["BATTERY_LOG_B"], "w") as f:
-            f.write(blog.snapshot())
+    server._hardware_port = port
+    try:
+        # c1 console wake -- generous: the connect() open can pulse the
+        # board's reset lines; a post-pulse reboot needs ~4-5 s (boot +
+        # selectTimed 3 s). A dead board ABORTS the tier here instead of
+        # burning every later step's timeout (observed 2026-12-08: board
+        # unresponsive from c2 on; record lines lost to stdout buffering).
+        s = hw._require_serial()
+        s.reset_input_buffer()
+        txt = ""
+        for _ in range(3):
+            # normalize to HIZ first: a previous interrupted run may have
+            # left the board in I2S/IR/LoRa mode (mode switching is global).
+            hw._send_line("mode hiz")
+            t = hw._read_until_prompt(6.0)
+            txt = t.decode("utf-8", "replace")
+            if t.strip() and ">" in txt[-40:]:
+                break
+            time.sleep(1.0)
+        alive = bool(txt.strip()) and ">" in txt[-40:]
+        bat.record("c1-console-wake", T, alive,
+                   f"prompt={txt.strip()[-24:]!r}" if alive else
+                   "BOARD UNRESPONSIVE -- power-cycle required "
+                   "(boot hang or crash); remaining steps skipped",
+                   txt[-300:])
+        if not alive:
+            return  # finally restores server._hardware
+
+        # c2 I2C cap bus: imu_read first forces the _ensure_i2c_cardputer
+        # walk (8/9/100k) -- the session open_i2c path is rig-era and does
+        # not answer the Cardputer config walk. Scan then runs via the MCP
+        # session tools when open_i2c cooperates, else hardware-level.
+        d_walk = await mcp_call("imu_read", {})
+        d = await mcp_call("open_i2c", {"speed": 100000,
+                                        "engagement_name": "battery-cardputer-i2c"})
+        sid = d.get("session_id")
+        if sid is not None:
+            d = await mcp_call("i2c_scan", {"session_id": sid})
+            devs = {x.get("address_7bit") for x in d.get("devices", [])}
+            scan_src = "mcp:i2c_scan"
+            await mcp_call("close_i2c", {"session_id": sid})
+        else:
+            raw = hw.i2c_scan(0x00, 0x7F)  # raw 8-bit (<<1) addresses
+            devs = {a >> 1 for a in raw}
+            scan_src = "hw.i2c_scan (open_i2c fallback: " \
+                       + str(d.get("error", "?"))[:60] + ")"
+        missing = CARDPUTER_I2C_EXPECTED - devs
+        bat.record("c2-i2c-scan", T, d_walk.get("ok") is True and not missing,
+                   f"[{scan_src}] devices={[hex(x) for x in sorted(devs)]}"
+                   + (f" MISSING={[hex(x) for x in sorted(missing)]}" if missing
+                      else ""),
+                   json.dumps(d)[:300])
+
+        # c3 BMI270 WHO_AM_I.
+        d = await mcp_call("imu_read", {})
+        bat.record("c3-imu-whoami", T,
+                   d.get("who_am_i_valid") is True
+                   and d.get("value_hex") == "0x24",
+                   f"WHO_AM_I={d.get('value_hex')} @0x{int(d.get('address', 0)):02X}",
+                   json.dumps(d)[:300])
+
+        # c4/c5 GNSS.
+        d = await mcp_call("gnss_open", {})
+        bat.record("c4-gnss-open", T, d.get("ok") is True,
+                   f"walk={d.get('walk_performed')} rx={d.get('rx_pin')} "
+                   f"tx={d.get('tx_pin')} baud={d.get('baud')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("gnss_read", {"duration_s": 6})
+        nofix = d.get("sentence_count", 0) >= 1 and not d.get("fix")
+        bat.record("c5-gnss-read", T, d.get("sentence_count", 0) >= 1,
+                   f"sentences={d.get('sentence_count')} fix={d.get('fix')} "
+                   f"lat={d.get('lat')} lon={d.get('lon')} sats={d.get('sats_used')} "
+                   f"hdop={d.get('hdop')} antenna_open={d.get('antenna_open')}"
+                   + (" (no-fix: report-only, indoor/sky)" if nofix else ""),
+                   json.dumps(d)[:300], known=nofix)
+        d = await mcp_call("gnss_close", {})
+        bat.record("c5b-gnss-close", T, d.get("ok") is True, "uart released",
+                   json.dumps(d)[:300])
+
+        # c6-c11 LoRa.
+        d = await mcp_call("lora_config", {})
+        bat.record("c6-lora-config", T, d.get("ok") is True,
+                   f"walk={d.get('walk_performed')} pins={d.get('pins')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("lora_status", {})
+        bat.record("c7-lora-status", T, d.get("state") == "ready",
+                   f"state={d.get('state')} freq={(d.get('profile') or {}).get('freq_mhz')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("lora_rssi", {"interval_ms": 250, "duration_s": 2})
+        bat.record("c8-lora-rssi", T,
+                   d.get("ok") is True and d.get("avg_dbm") is not None,
+                   f"avg={d.get('avg_dbm')} min={d.get('min_dbm')} "
+                   f"max={d.get('max_dbm')} samples={d.get('samples')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("lora_cad", {"interval_ms": 250, "duration_s": 2})
+        bat.record("c9-lora-cad", T,
+                   d.get("ok") is True and d.get("checks") is not None,
+                   f"checks={d.get('checks')} detected={d.get('detected')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("lora_scan", {"start_mhz": 867.0, "end_mhz": 869.0,
+                                         "duration_s": 10})
+        bat.record("c10-lora-scan", T,
+                   d.get("ok") is True and d.get("passes") is not None,
+                   f"passes={d.get('passes')} samples={d.get('samples')} "
+                   f"hits={d.get('hit_events')}",
+                   json.dumps(d)[:300])
+        payload = f"BP-BATTERY-{int(time.time()) % 100000:05d}"
+        d = await mcp_call("lora_send", {"payload": payload, "_confirmed": True})
+        sent = d.get("ok") is True and "LoRa TX: sent." in d.get("raw", "")
+        st = await mcp_call("lora_status", {})
+        tx = (st.get("counters") or {}).get("tx")
+        bat.record("c11-lora-send", T, sent and (tx or 0) >= 1,
+                   f"{payload} sent={sent} tx_counter={tx} "
+                   f"airtime={d.get('airtime_ms')}ms",
+                   json.dumps(d)[:300])
+
+        # c12-c14 IR (emitter -> Port B receiver loopback on GPIO1).
+        d = await mcp_call("ir_config", {})
+        bat.record("c12-ir-config", T, d.get("ok") is True,
+                   f"tx={d.get('tx_pin')} rx={d.get('rx_pin')}",
+                   json.dumps(d)[:300])
+        d = await mcp_call("ir_send", {"address": 0, "subaddress": 0,
+                                       "command": 64, "_confirmed": True})
+        bat.record("c13-ir-send", T,
+                   d.get("ok") is True and "IR command sent" in d.get("raw", ""),
+                   f"proto={d.get('protocol')}", json.dumps(d)[:300])
+
+        async def _loopback(command: int):
+            a = await mcp_call("ir_capture_start", {})
+            s2 = await mcp_call("ir_send", {"address": 0, "subaddress": 0,
+                                            "command": command,
+                                            "_confirmed": True})
+            time.sleep(0.5)
+            r = await mcp_call("ir_capture_read", {})
+            await mcp_call("ir_capture_stop", {})
+            return (a.get("ok") is True and s2.get("ok") is True,
+                    r.get("frames", []))
+
+        ok14, frames = await _loopback(65)
+        detail14 = (f"loopback frames={len(frames)} "
+                    f"cmds={[f.get('command') for f in frames][:8]}")
+        if not (ok14 and frames):
+            # c14b fallback: discovery sweep over candidate RX pins (§8).
+            # GPIO1 is the confirmed pin; the sweep only runs if it failed.
+            for pin in (2, 8, 9):
+                await mcp_call("ir_config", {"rx_pin": pin})
+                okb, frames = await _loopback(65)
+                if okb and frames:
+                    detail14 += f" | c14b: frames on GPIO{pin}"
+                    ok14 = True
+                    break
+                detail14 += f" | c14b GPIO{pin}: 0 frames"
+        bat.record("c14-ir-loopback", T, ok14 and bool(frames), detail14,
+                   json.dumps(frames[:3])[:300],
+                   known=not (ok14 and frames))
+
+        # c15 I2S speaker (no MCP tool -- raw console, §12 deviation note).
+        hw._send_line("mode i2s")
+        buf = hw._config_walk(
+            [(b"BCLK GPIO", ""), (b"LRCK/WS GPIO", ""), (b"DATA GPIO", ""),
+             (b"Sample rate", ""), (b"Bits per sample", ""),
+             (b"Audio level", "")],
+            done=(b"I2S configured.",), timeout=15.0)
+        hw._send_line("play 440 300")
+        t = hw._wait_text(b"I2S Play: Done.", 10.0)
+        i2s_walked = b"I2S configured." in buf
+        i2s_played = b"I2S Play: Done." in t
+        bat.record("c15-i2s-play", T, i2s_walked and i2s_played,
+                   f"walk={i2s_walked} play_done={i2s_played}",
+                   (buf + t).decode("utf-8", "replace")[-300:])
+
+        # c16 teardown: leave via MCP, board ends at HIZ>.
+        d = await mcp_call("ir_close", {})
+        bat.record("c16-teardown", T,
+                   d.get("ok") is True and "HIZ>" in d.get("raw", ""),
+                   "board at HIZ>", json.dumps(d)[:300])
+    finally:
+        server._hardware = saved_hw
+        server._hardware_port = saved_port
+
+
+def _selected_tiers() -> set[str]:
+    """Tier selection: --tiers a,b,c (or --tiers=a,b,c) else $BATTERY_TIERS.
+
+    Default (nothing set): all tiers, original behaviour. Names: console,
+    mcp, radio, spi, cardputer. 'radio' gates both the radio console and
+    radio MCP tiers (they were always run together).
+    """
+    names = {"console", "mcp", "radio", "spi", "cardputer"}
+    argv = sys.argv[1:]
+    sel = None
+    for i, a in enumerate(argv):
+        if a == "--tiers" and i + 1 < len(argv):
+            sel = argv[i + 1]
+            break
+        if a.startswith("--tiers="):
+            sel = a.split("=", 1)[1]
+            break
+    if sel is None:
+        sel = os.environ.get("BATTERY_TIERS", "")
+    if not sel.strip():
+        return names
+    picked = {x.strip() for x in sel.split(",") if x.strip()}
+    unknown = picked - names
+    if unknown:
+        print(f"unknown tier(s): {sorted(unknown)}; known: {sorted(names)}")
+        sys.exit(2)
+    return picked
+
+
+def main() -> int:
+    sel = _selected_tiers()
+    bat = Battery()
+    blog = None
+    if sel & {"console", "radio"}:
+        blog = BLog(B_PORT)
+        con = Console(A_PORT)
+        time.sleep(0.5)
+        if "console" in sel:
+            run_console_tier(bat, con, blog)
+        if "radio" in sel:
+            run_radio_console_tier(bat, con)
+        con.close()
+    if sel & {"mcp", "radio", "spi"}:
+        if blog is None:
+            blog = BLog(B_PORT)
+        hw = BitPirateHardware.connect(A_PORT)
+        if os.environ.get("BATTERY_LOG_A"):
+            hw.serial = _TeeSerial(hw.serial, os.environ["BATTERY_LOG_A"])
+        server._hardware = hw
+        server._hardware_port = A_PORT
+        if "mcp" in sel:
+            asyncio.run(run_mcp_tier(bat, blog))
+        if "radio" in sel:
+            asyncio.run(run_radio_mcp_tier(bat, blog))
+        if "spi" in sel:
+            asyncio.run(run_spi_tier(bat, blog))
+    if "cardputer" in sel:
+        asyncio.run(run_cardputer_tier(bat))
+    if blog is not None:
+        blog.close()
+        if os.environ.get("BATTERY_LOG_B"):
+            with open(os.environ["BATTERY_LOG_B"], "w") as f:
+                f.write(blog.snapshot())
 
     s = bat.summary()
     print("=" * 60)
