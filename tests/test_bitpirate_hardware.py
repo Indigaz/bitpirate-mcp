@@ -97,7 +97,7 @@ class FakeSerial:
 @pytest.fixture
 def hw() -> tuple[BitPirateHardware, FakeSerial]:
     fake = FakeSerial()
-    h = BitPirateHardware.__new__(BitPirateHardware)
+    h = BitPirateHardware()  # real ctor: sets capability-state defaults
     h.port = "/dev/ttyACM0"
     h.baud = 115200
     h.serial = fake  # type: ignore[assignment]
