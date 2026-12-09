@@ -201,6 +201,41 @@ knows but must never become tools (`jam`, `spam`, `cw`/`ear`, `waterfall`,
 asserted absent by `tests/test_cardputer_tiers.py`; the `_confirmed` gate
 parameter is stripped from `arguments` after the approval check.
 
+## Firmware compatibility
+
+The driver targets the official ESP32-Bit-Pirate console protocol, but some
+console commands it uses post-date the **v1.8 release**. The driver detects
+missing commands in-band on first use (the firmware answers
+`Unknown command. Available X commands:`), caches the result per session, and
+returns a clear `FirmwareCapabilityError` — e.g. `Firmware lacks 'xfer' - raw
+1-Wire transfer (xfer) landed upstream after the v1.8 release (PR #201,
+merged 2026-12-01); flash a post-v1.8 build` — instead of timing out. Repeat
+calls fast-fail without touching the wire.
+
+| Tool group | Official v1.8 | Post-v1.8 upstream* | Bench fork** |
+|---|---|---|---|
+| DIO / PWM / servo, I2C (scan/read/write/config/slave), IMU, SPI/flash, 1-Wire (ping/read/scan/temp/write-sp), Wi-Fi/BLE, I2S play | ✅ | ✅ | ✅ |
+| LoRa (status/send/rssi/cad/scan/receive/config) | ✅† | ✅ | ✅ |
+| GNSS open/read/close (sniff-based NMEA) | ✅ | ✅ | ✅ |
+| IR send / receive / setprotocol | ✅ | ✅ | ✅ |
+| UART reads (read_output / scan_baud / uart_ping — `uread`) | ❌ clear error | ✅ | ✅ |
+| 1-Wire raw transfer (onewire_search / onewire_read — `xfer`) | ❌ clear error | ✅ | ✅ |
+| measure_pin / capture / measure_frequency (`wizreport` / `logiccap` / `freqms`) | ❌ clear error | ✅ | ✅ |
+| ir_capture_start / read / stop | ⚠️ blocking-receive fallback | ⚠️ fallback | ✅ native task |
+
+\* geo-tp `pioarduino` after 2026-12-01 (PRs #201–#203 merged upstream).
+\*\* Indigaz/ESP32-Bit-Pirate `pioarduino` (adds background IR capture
+`recvarm`/`recvread`/`recvstop` + timed terminal select for headless boots).
+
+† LoRa on the **Cardputer-Adv** under official v1.8: the cap radio's
+PI4IOE power/antenna bring-up (upstream `d5a16774`) postdates v1.8 — the
+radio probe may fail there; use a post-v1.8 build for Cardputer LoRa.
+
+IR fallback note: without `recvarm` there is no background decode task — each
+`ir_capture_read` opens a short blocking-receive window (the `receive`
+monitor); frames arriving between windows are missed. Emitter→receiver
+loopback still works when the signal is present inside a window.
+
 ## Install
 
 ```bash
