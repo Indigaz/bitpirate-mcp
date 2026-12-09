@@ -431,8 +431,8 @@ class BitPirateHardware:
     # -- lifecycle --
 
     @classmethod
-    def connect(cls, port: str = DEFAULT_PORT) -> "BitPirateHardware":
-        obj = cls(port)
+    def connect(cls, port: str = DEFAULT_PORT, **kwargs) -> "BitPirateHardware":
+        obj = cls(port, **kwargs)
         s = serial.Serial(port, CONSOLE_BAUD, timeout=0.2)
         s.reset_input_buffer()
         obj.serial = s
@@ -1807,6 +1807,691 @@ class BitPirateHardware:
         t = self._radio_cmd("reset", (BT_RESET_MARK,), 6.0)
         return {"ok": BT_RESET_MARK in t, "raw": t.decode("utf-8", "replace")}
 
+    # ==================================================================
+    # Cardputer-Adv peripheral tier -- LoRa / GNSS / IR / IMU
+    # Plan: ~/.hermes/plans/2026-12-07_cardputer-peripheral-tier-design.md
+    # All console behavior below was verified live 2026-12-07 on the
+    # Cardputer-Adv (MAC D8:85:AC:A3:D6:84) running bench firmware
+    # 70eb3ed7 (patches 4b937c75 timed terminal select + 70eb3ed7 IR
+    # background capture). Pin defaults come from module constants, NOT
+    # constructor attributes, so these tools work on any instance.
+    # ==================================================================
+
+    def _validate_cardputer_pin(self, pin: int, what: str = "Pin") -> int:
+        """Board-specific pin validation. The driver-level PROTECTED_PINS is
+        the rig board's strapping set and would reject LoRa RST=3; the
+        Cardputer-Adv env defines its own list (see CARDPUTER_PROTECTED_PINS).
+        """
+        if not isinstance(pin, int) or isinstance(pin, bool):
+            raise ValueError(f"{what} must be an int, got: {pin!r}")
+        if pin < 0 or pin > 48:
+            raise ValueError(f"{what} must be 0-48, got: {pin}")
+        if pin in CARDPUTER_PROTECTED_PINS:
+            raise ValueError(
+                f"{what} {pin} is strapping-protected on Cardputer-Adv"
+            )
+        return pin
+
+    def _config_walk(self, answers: list[tuple[bytes, str]],
+                     done: tuple[bytes, ...], timeout: float) -> bytes:
+        """Send-driven config-walk responder for the Cardputer tier.
+
+        Reads the console; whenever it goes quiescent on a `label [def]:`
+        prompt line, sends the mapped answer ("" accepts the displayed
+        default). Key matching is substring-based and order-independent, so
+        the walk survives prompt reordering. Stops at any `done` marker, at
+        a mode prompt (walk skipped -- board already configured), or at
+        `timeout` (caller checks markers). At most len(answers)+3 lines are
+        answered so an unexpected prompt cannot loop forever.
+        """
+        s = self._require_serial()
+        buf = b""
+        answered: set[int] = set()
+        empty_sent = 0
+        cap = len(answers) + 3
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            chunk = s.read(4096)
+            if chunk:
+                buf += chunk
+                if any(m in buf for m in done):
+                    break
+                continue
+            # quiescent -- inspect the tail for a prompt line to answer
+            tail = buf[-200:].decode("utf-8", "replace")
+            if PROMPT_RE.search(tail):
+                break  # mode prompt: walk skipped or finished
+            lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+            last = lines[-1] if lines else ""
+            if not last.endswith(":"):
+                continue
+            if len(answered) + empty_sent >= cap:
+                break
+            matched = False
+            for i, (key, ans) in enumerate(answers):
+                if i not in answered and key.decode() in last:
+                    self._send_line(ans)
+                    answered.add(i)
+                    matched = True
+                    break
+            if not matched:
+                self._send_line("")  # unknown prompt: accept default once
+                empty_sent += 1
+        return buf
+
+    def _ensure_lora(self, pins: tuple[int, ...] | None = None
+                     ) -> tuple[bytes, bool]:
+        """Enter LORA mode, answering the pin walk if it appears.
+
+        Returns (transcript, walk_performed). Raises BitPirateCLIError when
+        neither the ready mark nor a mode prompt shows up (mode entry never
+        confirmed -- same contract as _ensure_wifi/_ensure_bt).
+        """
+        if self._active_mode == "lora":
+            return b"", False
+        if pins is not None:
+            if len(pins) != 7:
+                raise ValueError(
+                    "pins must be (sck, miso, mosi, cs, rst, busy, dio1)"
+                )
+            for p in pins:
+                self._validate_cardputer_pin(p, "LoRa pin")
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode lora")
+        if pins is None:
+            answers = [(LORA_WALK_KEYS[i], "") for i in range(7)]
+        else:
+            answers = [(LORA_WALK_KEYS[i], str(pins[i])) for i in range(7)]
+        answers.append((b"Configure radio settings", ""))  # n -> default profile
+        buf = self._config_walk(answers, done=(LORA_READY_MARK,
+                                               LORA_CONFIGURED_MARK),
+                                timeout=T_LORA_CONFIG)
+        self._active_mode = "lora"
+        if LORA_READY_MARK in buf or LORA_CONFIGURED_MARK in buf:
+            return buf, True
+        if PROMPT_RE.search(buf[-120:].decode("utf-8", "replace")):
+            return buf, False  # already configured; walk skipped
+        raise BitPirateCLIError(
+            "lora mode entry not confirmed (no ready mark, no prompt)",
+            buf.decode("utf-8", "replace"),
+        )
+
+    def _lora_monitor(self, cmd: str, duration_s: float,
+                      base_timeout: float) -> bytes:
+        """Start a LoRa monitor loop (rssi/cad/scan/receive shape), let it
+        run `duration_s`, stop it with ENTER, drain to the prompt. The
+        banner wait is best-effort (monitors that lack the stop banner still
+        work via the duration sleep)."""
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line(cmd)
+        self._wait_text(MONITOR_STOP_PROMPT, 3.0)  # best effort
+        time.sleep(duration_s)
+        self._send_line("")  # ENTER stops the monitor
+        return self._read_until_prompt(base_timeout + duration_s)
+
+    # -- LoRa ------------------------------------------------------------
+
+    def lora_status(self) -> dict:
+        """LoRa status block: state, profile, pins, counters, last RX."""
+        self._ensure_lora()
+        t = self._radio_cmd("status", (LORA_STATUS_MARK,), T_LORA_STATUS)
+        text = t.decode("utf-8", "replace")
+        parsed = parse_lora_status(text)
+        return {"ok": LORA_STATUS_MARK in t, **parsed, "raw": text}
+
+    def lora_send(self, payload: str) -> dict:
+        """Transmit a printable-ASCII payload (<= 64 chars, airtime bound).
+
+        The firmware sends 3 repeats per `send`. APPROVAL_WRITE: this is an
+        RF transmission -- the RP-SMA antenna MUST be fitted first (M5Stack
+        docs: no antenna -> permanent hardware damage).
+        """
+        if not isinstance(payload, str) or not payload:
+            raise ValueError("payload must be a non-empty string")
+        if len(payload) > 64:
+            raise ValueError("payload must be <= 64 chars (airtime bound)")
+        if any(ord(c) < 32 or ord(c) > 126 for c in payload):
+            raise ValueError("payload must be printable ASCII (32-126)")
+        self._ensure_lora()
+        n = len(payload.encode("utf-8", "ignore"))
+        t = self._radio_cmd(
+            f"send {payload}",
+            (LORA_TX_SENT, LORA_TX_FAIL, b"Usage: send", b"payload too long"),
+            T_LORA_SEND_BASE + n * 0.05,
+        )
+        text = t.decode("utf-8", "replace")
+        ok = LORA_TX_SENT in t
+        return {"ok": ok, "payload": payload, "bytes": n,
+                **parse_lora_tx(text), "raw": text}
+
+    def lora_setfreq(self, mhz: float) -> dict:
+        """Set + persist the center frequency (cap band 860.0-930.0 MHz)."""
+        if isinstance(mhz, bool) or not isinstance(mhz, (int, float)):
+            raise ValueError(f"mhz must be a number, got: {mhz!r}")
+        mhz = float(mhz)
+        if not (860.0 <= mhz <= 930.0):
+            raise ValueError(f"mhz must be 860.0-930.0 (cap band), got: {mhz}")
+        self._ensure_lora()
+        t = self._radio_cmd(
+            f"setfreq {mhz}",
+            (LORA_FREQ_SAVED, LORA_FREQ_REJECTED, b"Usage: setfreq"),
+            T_LORA_SETFREQ,
+        )
+        text = t.decode("utf-8", "replace")
+        m = re.search(r"Freq:\s*([\d.]+)\s*MHz", text)
+        return {"ok": LORA_FREQ_SAVED in t, "mhz": mhz,
+                "freq_mhz": float(m.group(1)) if m else None, "raw": text}
+
+    def lora_rssi(self, interval_ms: int = 250, duration_s: float = 2.0) -> dict:
+        """Passive RSSI monitor: samples for duration_s, then stops (ENTER)."""
+        if isinstance(interval_ms, bool) or not isinstance(interval_ms, int):
+            raise ValueError(f"interval_ms must be an int, got: {interval_ms!r}")
+        if not (20 <= interval_ms <= 5000):
+            raise ValueError(f"interval_ms must be 20-5000, got: {interval_ms}")
+        if not (0.2 <= duration_s <= 120.0):
+            raise ValueError(f"duration_s must be 0.2-120, got: {duration_s}")
+        self._ensure_lora()
+        buf = self._lora_monitor(f"rssi {interval_ms}", duration_s,
+                                 T_LORA_MONITOR_BASE)
+        text = buf.decode("utf-8", "replace")
+        return {"ok": RSSI_SUMMARY in buf, "interval_ms": interval_ms,
+                "duration_s": duration_s, **parse_lora_rssi(text), "raw": text}
+
+    def lora_cad(self, interval_ms: int = 250, duration_s: float = 2.0) -> dict:
+        """Passive channel-activity detector: checks for duration_s."""
+        if isinstance(interval_ms, bool) or not isinstance(interval_ms, int):
+            raise ValueError(f"interval_ms must be an int, got: {interval_ms!r}")
+        if not (20 <= interval_ms <= 5000):
+            raise ValueError(f"interval_ms must be 20-5000, got: {interval_ms}")
+        if not (0.2 <= duration_s <= 120.0):
+            raise ValueError(f"duration_s must be 0.2-120, got: {duration_s}")
+        self._ensure_lora()
+        buf = self._lora_monitor(f"cad {interval_ms}", duration_s,
+                                 T_LORA_MONITOR_BASE)
+        text = buf.decode("utf-8", "replace")
+        return {"ok": CAD_SUMMARY in buf, "interval_ms": interval_ms,
+                "duration_s": duration_s, **parse_lora_cad(text), "raw": text}
+
+    def lora_scan(self, start_mhz: float | None = None,
+                  end_mhz: float | None = None,
+                  duration_s: float = 20.0) -> dict:
+        """Passive RSSI scan across a frequency window (answers the scan
+        walk; empty answers keep firmware defaults)."""
+        for name, v in (("start_mhz", start_mhz), ("end_mhz", end_mhz)):
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(f"{name} must be a number, got: {v!r}")
+                if not (860.0 <= float(v) <= 930.0):
+                    raise ValueError(f"{name} must be 860.0-930.0, got: {v}")
+        if start_mhz is not None and end_mhz is not None and end_mhz < start_mhz:
+            raise ValueError("end_mhz must be >= start_mhz")
+        if not (1.0 <= duration_s <= 120.0):
+            raise ValueError(f"duration_s must be 1-120, got: {duration_s}")
+        self._ensure_lora()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("scan")  # starts the scan walk (prompts follow)
+        answers = [
+            (b"Start frequency MHz",
+             "" if start_mhz is None else str(start_mhz)),
+            (b"End frequency MHz", "" if end_mhz is None else str(end_mhz)),
+            (b"Step MHz", ""),
+            (b"Dwell per frequency (ms)", ""),
+            (b"Peak threshold (dBm)", ""),
+        ]
+        buf = self._config_walk(answers, done=(MONITOR_STOP_PROMPT,),
+                                timeout=T_LORA_SCAN_BASE)
+        time.sleep(duration_s)
+        self._send_line("")  # ENTER stops the scan
+        buf += self._read_until_prompt(T_LORA_MONITOR_BASE + duration_s)
+        text = buf.decode("utf-8", "replace")
+        return {"ok": SCAN_SUMMARY in buf, "duration_s": duration_s,
+                **parse_lora_scan(text), "raw": text}
+
+    def lora_receive(self, duration_s: float = 5.0) -> dict:
+        """Passive packet capture for duration_s (needs a second radio on
+        the same profile to see traffic -- single-board runs report 0)."""
+        if not (0.5 <= duration_s <= 120.0):
+            raise ValueError(f"duration_s must be 0.5-120, got: {duration_s}")
+        self._ensure_lora()
+        buf = self._lora_monitor("receive", duration_s, T_LORA_MONITOR_BASE)
+        text = buf.decode("utf-8", "replace")
+        return {"ok": RX_SUMMARY in buf, "duration_s": duration_s,
+                **parse_lora_rx(text), "raw": text}
+
+    def lora_config(self, sck: int | None = None,
+                    miso: int | None = None,
+                    mosi: int | None = None,
+                    cs: int | None = None,
+                    rst: int | None = None,
+                    busy: int | None = None,
+                    dio1: int | None = None,
+                    custom_profile: bool = False) -> dict:
+        """(Re)configure the SX1262 pin map. Forces the walk via `config`
+        when the board reports already-configured. Custom radio profile is
+        phase 2 (plan section 1); use lora_setfreq for frequency changes.
+        None pins keep the Cardputer-Adv cap defaults."""
+        if custom_profile:
+            raise ValueError(
+                "custom radio profile is phase 2 (plan section 1); "
+                "use lora_setfreq for frequency changes"
+                )
+        given = (sck, miso, mosi, cs, rst, busy, dio1)
+        pins = tuple(CARDPUTER_LORA_PINS[i] if g is None else g
+                     for i, g in enumerate(given))
+        for p in pins:
+            self._validate_cardputer_pin(p, "LoRa pin")
+        self.reset_mode()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode lora")
+        answers = [(LORA_WALK_KEYS[i], str(pins[i])) for i in range(7)]
+        answers.append((b"Configure radio settings", ""))
+        buf = self._config_walk(answers, done=(LORA_READY_MARK,
+                                               LORA_CONFIGURED_MARK),
+                                timeout=T_LORA_CONFIG)
+        walked = LORA_READY_MARK in buf or LORA_CONFIGURED_MARK in buf
+        if not walked and PROMPT_RE.search(buf[-120:].decode("utf-8", "replace")):
+            # already configured -> force a re-walk via `config` in mode
+            # (handleConfig ends with "SX1262 configured.", not "ready.")
+            self._send_line("config")
+            buf += self._config_walk(answers, done=(LORA_READY_MARK,
+                                                    LORA_CONFIGURED_MARK),
+                                     timeout=T_LORA_CONFIG)
+            walked = LORA_READY_MARK in buf or LORA_CONFIGURED_MARK in buf
+        self._active_mode = "lora"
+        if not walked:
+            raise BitPirateCLIError(
+                "lora config not confirmed (no ready mark)",
+                buf.decode("utf-8", "replace"),
+            )
+        text = buf.decode("utf-8", "replace")
+        return {"ok": True, "walk_performed": True,
+                "pins": dict(zip(("sck", "miso", "mosi", "cs", "rst", "busy",
+                                  "dio1"), pins)),
+                "raw": text}
+
+    # -- GNSS (cap ATGM336H-6N on UART RX=13 / TX=15 @ 115200 8N1) --------
+
+    def _ensure_uart_gnss(self, rx: int | None = None, tx: int | None = None,
+                          baud: int | None = None) -> tuple[bytes, bool]:
+        """Enter UART mode configured for the cap GNSS (13/15/115200 8N1).
+        Returns (transcript, walk_performed)."""
+        rx = CARDPUTER_UART_RX if rx is None else rx
+        tx = CARDPUTER_UART_TX if tx is None else tx
+        baud = CARDPUTER_UART_BAUD if baud is None else baud
+        self._validate_cardputer_pin(rx, "UART RX pin")
+        self._validate_cardputer_pin(tx, "UART TX pin")
+        if isinstance(baud, bool) or not isinstance(baud, int):
+            raise ValueError(f"baud must be an int, got: {baud!r}")
+        if not (1200 <= baud <= 921600):
+            raise ValueError(f"baud must be 1200-921600, got: {baud}")
+        if self._active_mode == "uart":
+            return b"", False
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode uart")
+        answers = [
+            (b"RX GPIO", str(rx)),
+            (b"TX GPIO", str(tx)),
+            (b"Baud rate", str(baud)),
+            (b"Data bits", ""),   # 8
+            (b"Parity", ""),      # N
+            (b"Stop bits", ""),   # 1
+            (b"Inverted", ""),    # n
+            (b"Save baudrate", ""),  # n (NVS persistence is a bench choice)
+        ]
+        buf = self._config_walk(answers, done=(UART_MARK_CONFIGURED,),
+                                timeout=T_UART_CONFIG)
+        self._active_mode = "uart"
+        if UART_MARK_CONFIGURED in buf:
+            self.uart_rx, self.uart_tx, self.uart_baud = rx, tx, baud
+            return buf, True
+        if PROMPT_RE.search(buf[-120:].decode("utf-8", "replace")):
+            return buf, False  # already configured; walk skipped
+        raise BitPirateCLIError(
+            "uart mode entry not confirmed (no config walk, no prompt)",
+            buf.decode("utf-8", "replace"),
+        )
+
+    def gnss_open(self, rx_pin: int | None = None, tx_pin: int | None = None,
+                  baud: int | None = None) -> dict:
+        """Configure the UART for cap GNSS streaming (defaults 13/15/115200).
+        Idempotent: re-entry on an already-configured board skips the walk."""
+        buf, walked = self._ensure_uart_gnss(rx_pin, tx_pin, baud)
+        text = buf.decode("utf-8", "replace")
+        return {"ok": True, "walk_performed": walked,
+                "rx_pin": CARDPUTER_UART_RX if rx_pin is None else rx_pin,
+                "tx_pin": CARDPUTER_UART_TX if tx_pin is None else tx_pin,
+                "baud": CARDPUTER_UART_BAUD if baud is None else baud,
+                "raw": text}
+
+    def gnss_read(self, duration_s: float = 5.0) -> dict:
+        """Sniff the GNSS UART for duration_s and parse the NMEA stream.
+
+        Reports fix state, lat/lon/alt/sats/HDOP and the antenna status
+        sentence. Indoor runs may report no fix (report-only, not a fail).
+        """
+        if not (0.5 <= duration_s <= 60.0):
+            raise ValueError(f"duration_s must be 0.5-60, got: {duration_s}")
+        self._ensure_uart_gnss()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("sniff")
+        self._wait_text(b"Monitoring both lines", 3.0)  # best effort
+        end = time.monotonic() + duration_s
+        buf = b""
+        while time.monotonic() < end and len(buf) < 65536:
+            chunk = s.read(4096)
+            if chunk:
+                buf += chunk
+            else:
+                time.sleep(0.05)
+        self._send_line("")  # ENTER stops the sniff
+        buf += self._read_until_prompt(T_GNSS_STOP)
+        text = buf.decode("utf-8", "replace")
+        parsed = parse_nmea(text)
+        return {"ok": parsed["sentence_count"] >= 1,
+                "duration_s": duration_s, **parsed, "raw": text[-4000:]}
+
+    def gnss_close(self) -> dict:
+        """Leave UART mode (HIZ) so the GNSS pins are released."""
+        t = self._set_mode("hiz")
+        return {"ok": True, "raw": t.decode("utf-8", "replace")}
+
+    # -- Infrared (onboard emitter TX=44, Port B receiver RX=1) -----------
+
+    def _ensure_infrared(self, tx: int | None = None,
+                         rx: int | None = None) -> tuple[bytes, bool]:
+        """Enter INFRARED mode, answering the TX/RX walk if it appears."""
+        tx = CARDPUTER_IR_TX if tx is None else tx
+        rx = CARDPUTER_IR_RX_DEFAULT if rx is None else rx
+        self._validate_cardputer_pin(tx, "IR TX pin")
+        self._validate_cardputer_pin(rx, "IR RX pin")
+        if self._active_mode == "infrared":
+            return b"", False
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode infrared")
+        answers = [(b"Infrared TX GPIO", str(tx)),
+                   (b"Infrared RX GPIO", str(rx))]
+        buf = self._config_walk(answers, done=(IR_CONFIGURED,),
+                                timeout=T_IR_CONFIG)
+        self._active_mode = "infrared"
+        if IR_CONFIGURED in buf:
+            return buf, True
+        if PROMPT_RE.search(buf[-120:].decode("utf-8", "replace")):
+            return buf, False
+        raise BitPirateCLIError(
+            "infrared mode entry not confirmed (no config walk, no prompt)",
+            buf.decode("utf-8", "replace"),
+        )
+
+    def ir_config(self, tx_pin: int | None = None,
+                  rx_pin: int | None = None) -> dict:
+        """(Re)configure the IR TX/RX pins. Always forces the walk (via
+        `config` in mode when the board reports already-configured)."""
+        tx = CARDPUTER_IR_TX if tx_pin is None else tx_pin
+        rx = CARDPUTER_IR_RX_DEFAULT if rx_pin is None else rx_pin
+        self._validate_cardputer_pin(tx, "IR TX pin")
+        self._validate_cardputer_pin(rx, "IR RX pin")
+        self.reset_mode()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode infrared")
+        answers = [(b"Infrared TX GPIO", str(tx)),
+                   (b"Infrared RX GPIO", str(rx))]
+        buf = self._config_walk(answers, done=(IR_CONFIGURED,),
+                                timeout=T_IR_CONFIG)
+        if IR_CONFIGURED not in buf and PROMPT_RE.search(
+                buf[-120:].decode("utf-8", "replace")):
+            self._send_line("config")  # force re-walk inside the mode
+            buf += self._config_walk(answers, done=(IR_CONFIGURED,),
+                                     timeout=T_IR_CONFIG)
+        self._active_mode = "infrared"
+        if IR_CONFIGURED not in buf:
+            raise BitPirateCLIError(
+                "infrared config not confirmed (no configured mark)",
+                buf.decode("utf-8", "replace"),
+            )
+        text = buf.decode("utf-8", "replace")
+        return {"ok": True, "walk_performed": True, "tx_pin": tx, "rx_pin": rx,
+                "raw": text}
+
+    def ir_setprotocol(self, protocol: str | None = None,
+                       number: int | None = None) -> dict:
+        """Select the IR protocol by name (e.g. 'nec1') or list number.
+
+        The firmware prints a numbered protocol menu; this parses it, maps
+        the name to the number and answers the prompt. Exactly one of
+        `protocol`/`number` is required.
+        """
+        if (protocol is None) == (number is None):
+            raise ValueError("provide exactly one of protocol (name) or number")
+        self._ensure_infrared()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("setprotocol")
+        t = self._wait_text(IR_PROTOCOL_PROMPT, T_IR_CONFIG)
+        table = parse_ir_protocols(t.decode("utf-8", "replace"))
+        if not table:
+            raise BitPirateCLIError("protocol menu not parsed",
+                                    t.decode("utf-8", "replace"))
+        if protocol is not None:
+            key = str(protocol).lower()
+            if key not in table:
+                raise ValueError(
+                    f"unknown protocol {protocol!r}; known (first 12): "
+                    f"{sorted(table)[:12]}"
+                )
+            num = table[key]
+        else:
+            if isinstance(number, bool) or not isinstance(number, int):
+                raise ValueError(f"number must be an int, got: {number!r}")
+            if number not in table.values():
+                raise ValueError(
+                    f"number {number} not in 1-{len(table)}"
+                )
+            num = number
+        self._send_line(str(num))
+        t2 = self._wait_text(IR_PROTOCOL_CHANGED, T_IR_CAPTURE)
+        text = (t + t2).decode("utf-8", "replace")
+        ok = IR_PROTOCOL_CHANGED in t2
+        m = re.search(r"Protocol changed to (\S+)", text)
+        return {"ok": ok, "protocol": m.group(1) if m else protocol,
+                "number": num, "known_protocols": len(table),
+                "error": None if ok else (
+                    "invalid" if IR_PROTOCOL_INVALID in t2 else "no-confirm"),
+                "raw": text[-2000:]}
+
+    def ir_send(self, address: int, subaddress: int, command: int,
+                protocol: str | None = None) -> dict:
+        """Transmit one IR command (the firmware sends 3 repeats).
+
+        APPROVAL_WRITE: IR emission. With the Port B receiver in range this
+        is the emitter->receiver loopback test path (see ir_capture_*).
+        """
+        for name, v, lo, hi in (("address", address, 0, 32767),
+                                ("subaddress", subaddress, -1, 32767),
+                                ("command", command, 0, 32767)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(f"{name} must be an int, got: {v!r}")
+            if not (lo <= v <= hi):
+                raise ValueError(f"{name} must be {lo}-{hi}, got: {v}")
+        if protocol is not None:
+            self.ir_setprotocol(protocol=protocol)
+        self._ensure_infrared()
+        t = self._radio_cmd(
+            f"send {address} {subaddress} {command}",
+            (IR_SENT, b"Invalid", b"Usage:"),
+            T_IR_SEND,
+        )
+        text = t.decode("utf-8", "replace")
+        ok = IR_SENT in t
+        m = re.search(r"IR command sent with protocol (\S+)", text)
+        return {"ok": ok, "address": address, "subaddress": subaddress,
+                "command": command,
+                "protocol": m.group(1) if m else None, "raw": text}
+
+    def ir_receive(self, duration_s: float = 5.0) -> dict:
+        """One-shot IR decode monitor for duration_s (ENTER stops it).
+
+        Decodes any signal seen into protocol/device/command/raw-code
+        blocks; reports an empty list when nothing was received.
+        """
+        if not (0.5 <= duration_s <= 60.0):
+            raise ValueError(f"duration_s must be 0.5-60, got: {duration_s}")
+        self._ensure_infrared()
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("receive")
+        t1 = self._wait_text(IR_DECODE_PROMPT, 5.0)
+        self._send_line("y")
+        t2 = self._wait_text(IR_WAITING_MARK, 4.0)  # best effort
+        time.sleep(duration_s)
+        self._send_line("")  # ENTER exits the monitor
+        t3 = self._read_until_prompt(T_IR_MONITOR_BASE + duration_s)
+        buf = t1 + t2 + t3  # full transcript: decodes may land in any part
+        text = buf.decode("utf-8", "replace")
+        frames = parse_ir_receive(text)
+        for f in frames:  # coerce numerics where possible
+            for k in ("address", "subaddress", "command", "bits"):
+                try:
+                    f[k] = int(f[k])
+                except (TypeError, ValueError):
+                    pass
+        # ok = the monitor ran: decode prompt seen, a frame decoded, or the
+        # clean ENTER exit ("Stopped by user.") -- an idle run is a success.
+        return {"ok": IR_DECODE_PROMPT in buf or IR_DECODE_MARK in buf
+                or IR_RECEIVE_STOPPED in buf,
+                "duration_s": duration_s, "frames": frames,
+                "count": len(frames), "raw": text[-4000:]}
+
+    def ir_capture_start(self) -> dict:
+        """Arm the background IR capture task (recvarm). Idempotent: an
+        already-armed capture reports ok with already_armed=True."""
+        self._ensure_infrared()
+        t = self._radio_cmd(
+            "recvarm",
+            (IR_CAPTURE_ARMED, IR_CAPTURE_ALREADY, b"no RX pin"),
+            T_IR_CAPTURE,
+        )
+        text = t.decode("utf-8", "replace")
+        armed = IR_CAPTURE_ARMED in t
+        already = IR_CAPTURE_ALREADY in t
+        m = re.search(r"armed on GPIO (\d+)", text)
+        return {"ok": armed or already, "armed": armed,
+                "already_armed": already,
+                "rx_gpio": int(m.group(1)) if m else None, "raw": text}
+
+    def ir_capture_read(self) -> dict:
+        """Read the captured frames (recvread) without stopping the capture.
+
+        Frame shape (firmware 70eb3ed7): `#N <proto> addr=<d> sub=<s>
+        cmd=<f> val=0x<HEX> t=<ms>` with optional [REPEAT]/[TRUNC] flags.
+        """
+        self._ensure_infrared()
+        t = self._radio_cmd("recvread", (IR_CAPTURE_COUNT, IR_CAPTURE_NOT_ARMED),
+                            T_IR_CAPTURE)
+        text = t.decode("utf-8", "replace")
+        if IR_CAPTURE_NOT_ARMED in t:
+            # NOTE: IR_CAPTURE_COUNT (b"INFRARED Capture:") is a prefix of
+            # the not-armed message, so the not-armed check must come first
+            # and stand alone.
+            return {"ok": False, "error": "not-armed", "raw": text}
+        parsed = parse_ir_capture(text)
+        m = re.search(r"INFRARED Capture: (\d+) frame", text)
+        parsed["reported_count"] = int(m.group(1)) if m else None
+        return {"ok": True, **parsed, "raw": text}
+
+    def ir_capture_stop(self) -> dict:
+        """Stop the background capture (recvstop) and report the count."""
+        self._ensure_infrared()
+        t = self._radio_cmd("recvstop", (IR_CAPTURE_STOPPED, IR_CAPTURE_NOT_ARMED),
+                            T_IR_CAPTURE)
+        text = t.decode("utf-8", "replace")
+        ok = IR_CAPTURE_STOPPED in t
+        m = re.search(r"stopped\. (\d+) frame", text)
+        return {"ok": ok, "count": int(m.group(1)) if m else None, "raw": text}
+
+    def ir_close(self) -> dict:
+        """Leave INFRARED mode (HIZ) so the IR pins are released."""
+        t = self._set_mode("hiz")
+        return {"ok": True, "raw": t.decode("utf-8", "replace")}
+
+    # -- IMU (BMI270 at 0x69 on the cap I2C bus, SDA=8 / SCL=9) -----------
+
+    def _ensure_i2c_cardputer(self) -> tuple[bytes, bool]:
+        """Enter I2C mode on the cap bus (SDA=8 / SCL=9 / 100 kHz)."""
+        if self._active_mode == "i2c":
+            return b"", False
+        s = self._require_serial()
+        s.reset_input_buffer()
+        self._send_line("mode i2c")
+        answers = [
+            (b"SDA GPIO", str(CARDPUTER_I2C_SDA)),
+            (b"SCL GPIO", str(CARDPUTER_I2C_SCL)),
+            (b"Frequency", str(CARDPUTER_I2C_HZ)),
+            (b"Save frequency", ""),
+        ]
+        buf = self._config_walk(answers, done=(I2C_MARK_CONFIGURED,),
+                                timeout=T_I2C_CONFIG)
+        self._active_mode = "i2c"
+        if I2C_MARK_CONFIGURED in buf:
+            self.i2c_sda = CARDPUTER_I2C_SDA
+            self.i2c_scl = CARDPUTER_I2C_SCL
+            self.i2c_speed = CARDPUTER_I2C_HZ
+            return buf, True
+        if PROMPT_RE.search(buf[-120:].decode("utf-8", "replace")):
+            return buf, False
+        raise BitPirateCLIError(
+            "i2c mode entry not confirmed (no config walk, no prompt)",
+            buf.decode("utf-8", "replace"),
+        )
+
+    def imu_read(self, address: int = 0x69, register: int = 0x00) -> dict:
+        """Read one I2C register on the cap bus (default: BMI270 WHO_AM_I).
+
+        address defaults to 0x69 (BMI270); register defaults to 0x00 whose
+        expected value is 0x24. who_am_i_valid is only meaningful for the
+        default pair. Works for any address on the bus (0x18 ES8311,
+        0x34 TCA8418, 0x43 PI4IOE5V6408) -- read-only register peek.
+        """
+        if isinstance(address, bool) or not isinstance(address, int):
+            raise ValueError(f"address must be an int, got: {address!r}")
+        if not (0x08 <= address <= 0x77):
+            raise ValueError(f"address must be 0x08-0x77, got: 0x{address:02X}")
+        if isinstance(register, bool) or not isinstance(register, int):
+            raise ValueError(f"register must be an int, got: {register!r}")
+        if not (0 <= register <= 0xFF):
+            raise ValueError(f"register must be 0x00-0xFF, got: 0x{register:02X}")
+        self._ensure_i2c_cardputer()
+        t = self._radio_cmd(
+            f"read 0x{address:02X} 0x{register:02X}",
+            (I2C_READ_OK, I2C_READ_NONE),
+            T_I2C_READ,
+        )
+        text = t.decode("utf-8", "replace")
+        m = re.search(
+            r"I2C Read:\s*0x([0-9A-Fa-f]{2})\s*\((\d+)\)\s*"
+            r"from reg 0x([0-9A-Fa-f]{2})\s*@\s*dev 0x([0-9A-Fa-f]{2})",
+            text,
+        )
+        if m:
+            value = int(m.group(2))
+            return {"ok": True, "address": address, "register": register,
+                    "value": value, "value_hex": f"0x{value:02X}",
+                    "who_am_i_valid": (address == 0x69 and register == 0x00
+                                       and value == 0x24),
+                    "raw": text}
+        if I2C_READ_NONE in t:
+            return {"ok": False, "error": "no-device", "address": address,
+                    "register": register, "raw": text}
+        return {"ok": False, "error": "unparsed", "address": address,
+                "register": register, "raw": text}
+
     # -- teardown --
 
     def disconnect(self) -> None:
@@ -1824,3 +2509,369 @@ class BitPirateHardware:
             finally:
                 self.serial = None
         self._active_mode = None
+
+
+# ============================================================================
+# Cardputer-Adv peripheral tier -- constants + parsers
+# Plan: ~/.hermes/plans/2026-12-07_cardputer-peripheral-tier-design.md
+# Every mark/prompt string below was verified live 2026-12-07 on the
+# Cardputer-Adv console (bench firmware 70eb3ed7). Parsers are pure
+# functions, unit-tested offline in tests/test_cardputer_parsers.py.
+# ============================================================================
+
+# Cap LoRa-1262 / Cap GNSS wiring on the Cardputer-Adv cap bus (env
+# [env:cardputer-adv] + M5Unified pin table; all live-verified).
+CARDPUTER_I2C_SDA: int = 8
+CARDPUTER_I2C_SCL: int = 9
+CARDPUTER_I2C_HZ: int = 100000
+CARDPUTER_UART_RX: int = 13        # cap GNSS TX -> firmware RX
+CARDPUTER_UART_TX: int = 15        # cap GNSS RX <- firmware TX
+CARDPUTER_UART_BAUD: int = 115200
+CARDPUTER_IR_TX: int = 44          # onboard emitter
+CARDPUTER_IR_RX_DEFAULT: int = 1   # Port B receiver (loopback-verified)
+CARDPUTER_LORA_PINS: tuple[int, ...] = (40, 39, 14, 5, 3, 6, 4)  # sck miso mosi cs rst busy dio1
+
+# Board-specific strapping pins (env PROTECTED_PINS for cardputer-adv).
+# NOT the driver-level PROTECTED_PINS: that is the rig board's set and
+# would reject LoRa RST=3.
+CARDPUTER_PROTECTED_PINS: frozenset[int] = frozenset(
+    {19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38}
+)
+
+# LoRa pin-walk prompt labels (exact, LoRaController::configurePins).
+LORA_WALK_KEYS: tuple[bytes, ...] = (
+    b"SX1262 SCK GPIO", b"SX1262 MISO GPIO", b"SX1262 MOSI GPIO",
+    b"SX1262 CS GPIO", b"SX1262 RESET GPIO", b"SX1262 BUSY GPIO",
+    b"SX1262 DIO1 GPIO",
+)
+
+# Mode / output marks (exact strings from live console transcripts).
+LORA_READY_MARK: bytes = b"LoRa SX1262 ready."
+LORA_CONFIGURED_MARK: bytes = b"SX1262 configured."
+LORA_STATUS_MARK: bytes = b"[LoRa SX1262]"
+LORA_TX_SENT: bytes = b"LoRa TX: sent."
+LORA_TX_FAIL: bytes = b"LoRa TX: failed."
+LORA_FREQ_SAVED: bytes = b"LoRa: frequency saved."
+LORA_FREQ_REJECTED: bytes = b"LoRa: frequency rejected."
+MONITOR_STOP_PROMPT: bytes = b"Stop: press [ENTER]"
+RSSI_SUMMARY: bytes = b"[RSSI summary]"
+CAD_SUMMARY: bytes = b"[CAD summary]"
+SCAN_SUMMARY: bytes = b"[Scan summary]"
+RX_SUMMARY: bytes = b"[RX summary]"
+
+IR_CONFIGURED: bytes = b"Infrared configured."
+IR_SENT: bytes = b"IR command sent with protocol"
+IR_PROTOCOL_PROMPT: bytes = b"Protocol Number >"
+IR_PROTOCOL_CHANGED: bytes = b"Protocol changed to "
+IR_PROTOCOL_INVALID: bytes = b"Invalid protocol number."
+IR_CAPTURE_ARMED: bytes = b"INFRARED Capture: armed on GPIO"
+IR_CAPTURE_ALREADY: bytes = b"INFRARED Capture: already armed."
+IR_CAPTURE_NOT_ARMED: bytes = b"INFRARED Capture: not armed."
+IR_CAPTURE_COUNT: bytes = b"INFRARED Capture:"
+IR_CAPTURE_STOPPED: bytes = b"INFRARED Capture: stopped."
+IR_DECODE_PROMPT: bytes = b"Decode infrared signal?"
+IR_RECEIVE_STOPPED: bytes = b"Stopped by user"
+IR_DECODE_MARK: bytes = b"Infrared signal received:"
+IR_WAITING_MARK: bytes = b"Waiting for next signal"
+
+I2C_READ_OK: bytes = b"I2C Read:"
+I2C_READ_NONE: bytes = b"No device found"
+
+# Timeouts (generous, house style: measured value x ~2-3).
+T_LORA_CONFIG = 40.0
+T_LORA_STATUS = 6.0
+T_LORA_SEND_BASE = 12.0
+T_LORA_SETFREQ = 8.0
+T_LORA_MONITOR_BASE = 8.0
+T_LORA_SCAN_BASE = 20.0
+T_IR_CONFIG = 12.0
+T_IR_SEND = 8.0
+T_IR_CAPTURE = 6.0
+T_IR_MONITOR_BASE = 8.0
+T_UART_CONFIG = 30.0
+T_I2C_CONFIG = 20.0
+T_I2C_READ = 6.0
+T_GNSS_STOP = 8.0
+
+
+# -- Cardputer-tier parsers (pure functions) --------------------------------
+
+def _section(text: str, start: str, *ends: str) -> str:
+    """Slice text from `start` up to the first of `ends` (or EOF)."""
+    i = text.find(start)
+    if i < 0:
+        return ""
+    j = len(text)
+    for e in ends:
+        k = text.find(e, i + len(start))
+        if k >= 0:
+            j = min(j, k)
+    return text[i:j]
+
+
+def _sec_num(sec, pattern: str, cast=float):
+    """First numeric match in `sec`, cast; None when absent/unparsable."""
+    m = re.search(pattern, sec)
+    if not m:
+        return None
+    try:
+        return cast(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_lora_status(text: str) -> dict:
+    """Section-scoped parse of the `status` block (state/profile/pins/
+    counters/last-RX). Field labels are best-effort regexes; `raw` in the
+    tool result always carries the full transcript."""
+    out = {"state": None, "rx_active": None, "profile": {}, "pins": {},
+           "counters": {}, "last_rx": None}
+    head = _section(text, "[LoRa SX1262]", "[Radio profile]")
+    prof = _section(text, "[Radio profile]", "[SPI pins]", "[Control pins]")
+    spi = _section(text, "[SPI pins]", "[Control pins]")
+    ctrl = _section(text, "[Control pins]", "[Counters]")
+    cnt = _section(text, "[Counters]", "[Last RX]")
+    out["state"] = _sec_num(head, r"State:\s*(\w+)", str)
+    out["rx_active"] = _sec_num(head, r"RX [Aa]ctive:\s*(\w+)", str)
+    p = out["profile"]
+    p["freq_mhz"] = _sec_num(prof, r"Freq:\s*([\d.]+)\s*MHz")
+    p["bandwidth"] = _sec_num(prof, r"BW:\s*([\d.]+)")
+    p["sf"] = _sec_num(prof, r"SF:\s*(\d+)", int)
+    p["cr_denominator"] = _sec_num(prof, r"CR:\s*4/(\d+)", int)
+    p["power_dbm"] = _sec_num(prof, r"Power:\s*(-?\d+)")
+    p["preamble"] = _sec_num(prof, r"Preamble:\s*(\d+)", int)
+    m = re.search(r"Sync:\s*0x([0-9A-Fa-f]+)", prof)
+    p["sync_word"] = m.group(1) if m else None
+    m = re.search(r"CRC:\s*(\S+)", prof)
+    p["crc"] = m.group(1) if m else None
+    m = re.search(r"IQ:\s*(\S+)", prof)
+    p["iq"] = m.group(1) if m else None
+    p["tcxo_v"] = _sec_num(ctrl, r"TCXO:\s*([\d.]+)")
+    pins = out["pins"]
+    for key, pat in (("sck", r"SCK:\s*(\d+)"), ("miso", r"MISO:\s*(\d+)"),
+                     ("mosi", r"MOSI:\s*(\d+)"), ("cs", r"CS:\s*(\d+)")):
+        pins[key] = _sec_num(spi, pat, int)
+    for key, pat in (("rst", r"RESET:\s*(\d+)"), ("busy", r"BUSY:\s*(\d+)"),
+                     ("dio1", r"DIO1:\s*(\d+)")):
+        pins[key] = _sec_num(ctrl, pat, int)
+    c = out["counters"]
+    c["tx"] = _sec_num(cnt, r"\bTX:\s*(\d+)", int)
+    c["tx_errors"] = _sec_num(cnt, r"TX errors:\s*(\d+)", int)
+    c["rx"] = _sec_num(cnt, r"\bRX:\s*(\d+)", int)
+    c["rx_errors"] = _sec_num(cnt, r"RX errors:\s*(\d+)", int)
+    c["rx_timeouts"] = _sec_num(cnt, r"RX timeouts:\s*(\d+)", int)
+    c["rx_dropped"] = _sec_num(cnt, r"RX dropped:\s*(\d+)", int)
+    i = text.find("[Last RX]")
+    lastrx = text[i + len("[Last RX]"):].strip() if i >= 0 else ""
+    out["last_rx"] = lastrx or None
+    return out
+
+
+def parse_lora_tx(text: str) -> dict:
+    """`[LoRa TX]` block: Length / Airtime / Time (+ payload hex in raw)."""
+    return {"length": _sec_num(text, r"Length\s*:\s*(\d+)", int),
+            "airtime_ms": _sec_num(text, r"Airtime[^:]*:\s*([\d.]+)"),
+            "time_ms": _sec_num(text, r"Time[^:]*:\s*([\d.]+)")}
+
+
+def parse_lora_rssi(text: str) -> dict:
+    """Per-sample count + the `[RSSI summary]` Min/Avg/Max."""
+    i = text.find("[RSSI summary]")
+    sec = text[i:] if i >= 0 else ""
+    return {"samples": len(re.findall(r"\[RSSI #\d+\]", text)),
+            "min_dbm": _sec_num(sec, r"Min:\s*(-?[\d.]+)"),
+            "avg_dbm": _sec_num(sec, r"Avg:\s*(-?[\d.]+)"),
+            "max_dbm": _sec_num(sec, r"Max:\s*(-?[\d.]+)")}
+
+
+def parse_lora_cad(text: str) -> dict:
+    """`[CAD summary]` Checks / Detected."""
+    i = text.find("[CAD summary]")
+    sec = text[i:] if i >= 0 else ""
+    return {"checks": _sec_num(sec, r"Checks:\s*(\d+)", int),
+            "detected": _sec_num(sec, r"Detected:\s*(\d+)", int)}
+
+
+def parse_lora_scan(text: str) -> dict:
+    """`[Scan summary]` Passes / Samples / Hit events."""
+    i = text.find("[Scan summary]")
+    sec = text[i:] if i >= 0 else ""
+    return {"passes": _sec_num(sec, r"Passes:\s*(\d+)", int),
+            "samples": _sec_num(sec, r"Samples:\s*(\d+)", int),
+            "hit_events": _sec_num(sec, r"Hit events:\s*(\d+)", int)}
+
+
+def parse_lora_rx(text: str) -> dict:
+    """`[RX summary]` counts + per-packet `[RX #N]` field blocks."""
+    i = text.find("[RX summary]")
+    sec = text[i:] if i >= 0 else ""
+    out = {"packets": _sec_num(sec, r"Packets:\s*(\d+)", int),
+           "errors": _sec_num(sec, r"Errors:\s*(\d+)", int),
+           "dropped": _sec_num(sec, r"Dropped:\s*(\d+)", int),
+           "received": []}
+    for m in re.finditer(
+            r"\[RX #(\d+)\]((?:.|\n)*?)(?=\[RX #|\n\s*\[RX summary\]|$)",
+            text):
+        blk = m.group(2)
+        out["received"].append({
+            "index": int(m.group(1)),
+            "time_ms": _sec_num(blk, r"Time:\s*([\d.]+)"),
+            "gap_ms": _sec_num(blk, r"Gap:\s*([\d.]+)"),
+            "length": _sec_num(blk, r"Length:\s*(\d+)", int),
+            "rssi_dbm": _sec_num(blk, r"RSSI:\s*(-?[\d.]+)"),
+            "snr_db": _sec_num(blk, r"SNR:\s*(-?[\d.]+)"),
+        })
+    return out
+
+
+# NMEA (GNSS): sentence regex + checksum validation + per-type extraction.
+# Console artifacts handled: ANSI escapes, [TX]/[RX] sniff tags, \r\n.
+_NMEA_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b")
+_NMEA_TAG_RE = re.compile(r"\[(?:TX|RX)\]")
+_NMEA_SENT_RE = re.compile(r"\$([A-Z]{2})([A-Z]{3}),([^\r\n$!*]*?)\*([0-9A-Fa-f]{2})")
+
+
+def _nmea_num(s):
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _nmea_deg(value, hemisphere):
+    """ddmm.mmmm + hemisphere -> signed decimal degrees."""
+    v = _nmea_num(value)
+    if v is None or not hemisphere:
+        return None
+    deg = int(v // 100)
+    out = deg + (v - deg * 100) / 60.0
+    if hemisphere.strip().upper() in ("S", "W"):
+        out = -out
+    return out
+
+
+def parse_nmea(text: str) -> dict:
+    """Parse an NMEA transcript (sniff output mixed with console noise).
+
+    Only checksum-valid sentences count. Returns fix state, position,
+    satellite/DOP figures, time/date and the antenna-status flags. Indoor
+    runs legitimately report fix=False -- callers treat that as report-only.
+    """
+    clean = _NMEA_TAG_RE.sub("", _NMEA_ESCAPE_RE.sub("", text))
+    out = {"sentence_count": 0, "sentence_types": [], "fix": False,
+           "fix_quality": None, "lat": None, "lon": None, "alt_m": None,
+           "geoid_m": None, "sats_used": None, "hdop": None, "pdop": None,
+           "vdop": None, "speed_knots": None, "track_deg": None,
+           "time_utc": None, "date_utc": None, "date_utc_iso": None,
+           "antenna_open": False, "antenna_short": False}
+    seen: set[str] = set()
+    for m in _NMEA_SENT_RE.finditer(clean):
+        talker, stype, body, ck = m.groups()
+        payload = talker + stype + "," + body
+        cks = 0
+        for ch in payload:
+            cks ^= ord(ch)
+        if cks != int(ck, 16):
+            continue  # checksum mismatch -> garbage, skip
+        if stype == "TXT":
+            stype = "GPTXT"  # normalize the 2+3 split of GPTXT sentences
+        out["sentence_count"] += 1
+        seen.add(stype)
+        f = body.split(",")
+        if stype == "RMC" and len(f) >= 9:
+            if f[1] == "A":
+                out["fix"] = True
+            out["time_utc"] = out["time_utc"] or (f[0] or None)
+            out["lat"] = _nmea_deg(f[2], f[3])
+            out["lon"] = _nmea_deg(f[4], f[5])
+            out["speed_knots"] = _nmea_num(f[6])
+            out["track_deg"] = _nmea_num(f[7])
+            out["date_utc"] = out["date_utc"] or (f[8] or None)
+        elif stype == "GGA" and len(f) >= 11:
+            q = _nmea_num(f[5])
+            out["fix_quality"] = q
+            if q is not None and q >= 1:
+                out["fix"] = True
+            out["lat"] = out["lat"] if out["lat"] is not None else _nmea_deg(f[1], f[2])
+            out["lon"] = out["lon"] if out["lon"] is not None else _nmea_deg(f[3], f[4])
+            out["alt_m"] = _nmea_num(f[8])
+            out["geoid_m"] = _nmea_num(f[10])
+            sv = _nmea_num(f[6])
+            if sv is not None:
+                out["sats_used"] = int(sv)
+            out["hdop"] = _nmea_num(f[7])
+        elif stype == "GSA" and len(f) >= 17:
+            out["pdop"] = _nmea_num(f[14])
+            out["hdop"] = out["hdop"] if out["hdop"] is not None else _nmea_num(f[15])
+            out["vdop"] = _nmea_num(f[16])
+            if out["sats_used"] is None:
+                # fallback: count used-SV slots (GGA may be absent)
+                n_sv = sum(1 for x in f[2:14] if x.strip())
+                if n_sv:
+                    out["sats_used"] = n_sv
+        elif stype == "ZDA" and len(f) >= 4:
+            # ZDA body: hhmmss.ss, dd, mm, yyyy, +/-hh, +/-mm
+            out["date_utc_iso"] = f"{f[3]}-{f[2].zfill(2)}-{f[1].zfill(2)}"
+        elif stype == "GLL" and len(f) >= 6:
+            out["lat"] = out["lat"] if out["lat"] is not None else _nmea_deg(f[0], f[1])
+            out["lon"] = out["lon"] if out["lon"] is not None else _nmea_deg(f[2], f[3])
+        elif stype == "VTG" and len(f) >= 7:
+            out["track_deg"] = out["track_deg"] if out["track_deg"] is not None else _nmea_num(f[0])
+            out["speed_knots"] = out["speed_knots"] if out["speed_knots"] is not None else _nmea_num(f[4])
+        elif stype == "GPTXT":
+            joined = " ".join(x for x in f if x).upper()
+            if "ANTENNA" in joined:
+                if "OPEN" in joined:
+                    out["antenna_open"] = True
+                if "SHORT" in joined:
+                    out["antenna_short"] = True
+    out["sentence_types"] = sorted(seen)
+    return out
+
+
+# Infrared parsers.
+_IR_PROTO_LINE_RE = re.compile(r"^\s*(\d+)\.\s+(\S+)\s*$", re.M)
+
+
+def parse_ir_protocols(text: str) -> dict:
+    """Map protocol name -> menu number from the `setprotocol` listing."""
+    return {name: int(num) for num, name in _IR_PROTO_LINE_RE.findall(text)}
+
+
+_IR_FRAME_RE = re.compile(
+    r"#(\d+)\s+(\S+)\s+addr=(-?\d+)\s+sub=(-?\d+)\s+cmd=(-?\d+)\s+"
+    r"val=(0x[0-9A-Fa-f]+)\s+t=(\d+)(\s+\[REPEAT\])?(\s+\[TRUNC\])?"
+)
+
+
+def parse_ir_capture(text: str) -> dict:
+    """Parse `recvread` frame lines (firmware 70eb3ed7 format)."""
+    frames = []
+    for m in _IR_FRAME_RE.finditer(text):
+        frames.append({"index": int(m.group(1)), "protocol": m.group(2),
+                       "address": int(m.group(3)),
+                       "subaddress": int(m.group(4)),
+                       "command": int(m.group(5)),
+                       "value": int(m.group(6), 16),
+                       "timestamp_ms": int(m.group(7)),
+                       "repeat": bool(m.group(8)),
+                       "truncated": bool(m.group(9))})
+    return {"frames": frames, "count": len(frames),
+            "overflow": "OVERFLOW" in text}
+
+
+def parse_ir_receive(text: str) -> list[dict]:
+    """Parse one-shot `receive` decode blocks (field values stay strings;
+    the tool method coerces the numeric ones)."""
+    frames = []
+    for blk in text.split("Infrared signal received:")[1:]:
+        d: dict = {}
+        for label, key in (("Protocol", "protocol"), ("Device", "address"),
+                           ("SubDev", "subaddress"), ("Command", "command"),
+                           ("Bits", "bits"), ("Raw code", "raw_code")):
+            m = re.search(re.escape(label) + r":\s*(\S+)", blk)
+            if m:
+                d[key] = m.group(1)
+        d["repeat"] = bool(re.search(r"Repeat:\s*yes", blk, re.I))
+        frames.append(d)
+    return frames
