@@ -49,7 +49,20 @@ def _get_hardware(port: str | None = None) -> BitPirateHardware:
             if not devices:
                 raise RuntimeError("No ESP32-Bit-Pirate console port found on USB")
             port = devices[0]["path"]
-        _hardware = BitPirateHardware.connect(port)
+        # Board pin overrides via env (Cardputer-Adv: BITPIRATE_I2C_SDA=8
+        # BITPIRATE_I2C_SCL=9 BITPIRATE_UART_RX=13 BITPIRATE_UART_TX=15).
+        # Defaults are the XIAO rig pins; unset env keeps prior behavior.
+        kw: dict = {}
+        for env, attr in (("BITPIRATE_I2C_SDA", "i2c_sda"),
+                          ("BITPIRATE_I2C_SCL", "i2c_scl"),
+                          ("BITPIRATE_I2C_SPEED", "i2c_speed"),
+                          ("BITPIRATE_UART_RX", "uart_rx"),
+                          ("BITPIRATE_UART_TX", "uart_tx"),
+                          ("BITPIRATE_UART_BAUD", "uart_baud")):
+            raw = os.environ.get(env)
+            if raw:
+                kw[attr] = int(raw)
+        _hardware = BitPirateHardware.connect(port, **kw)
         _hardware_port = port
     return _hardware
 
@@ -1180,6 +1193,323 @@ TOOL_DEFINITIONS = [
         ),
         inputSchema={"type": "object", "properties": {}, "required": []},
     ),
+    # -- Cardputer-Adv peripheral tier (LoRa / GNSS / IR / IMU) -----------
+    # Plan: ~/.hermes/plans/2026-12-07_cardputer-peripheral-tier-design.md
+    # Pin defaults are the Cardputer-Adv cap-bus map; tools work on any
+    # board but are *tuned* for Cardputer-Adv + Cap LoRa-1262/GNSS.
+    Tool(
+        name="lora_status",
+        description=(
+            "LoRa radio status: state, profile (freq/BW/SF/CR/power), SPI + "
+            "control pins, TX/RX counters, last RX. "
+            "[read-only] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="lora_send",
+        description=(
+            "Transmit a LoRa packet (printable ASCII, 1-64 chars; firmware "
+            "sends 3 repeats). RF EMISSION -- the RP-SMA antenna must be "
+            "fitted first. Requires _confirmed: true. "
+            "[approval-write] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "payload": {"type": "string", "maxLength": 64,
+                            "description": "Printable-ASCII payload (1-64 chars)"},
+                "_confirmed": {"type": "boolean", "default": False,
+                               "description": "Set true to confirm execution"},
+            },
+            "required": ["payload"],
+        },
+        annotations={"destructiveHint": True, "readOnlyHint": False},
+    ),
+    Tool(
+        name="lora_setfreq",
+        description=(
+            "Set + persist the LoRa center frequency (860.0-930.0 MHz cap "
+            "band). "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "mhz": {"type": "number", "minimum": 860.0, "maximum": 930.0,
+                        "description": "Center frequency in MHz"},
+            },
+            "required": ["mhz"],
+        },
+    ),
+    Tool(
+        name="lora_rssi",
+        description=(
+            "Passive RSSI monitor: samples the channel for duration_s and "
+            "reports Min/Avg/Max dBm. "
+            "[read-only] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "interval_ms": {"type": "integer", "minimum": 20,
+                                "maximum": 5000, "default": 250},
+                "duration_s": {"type": "number", "minimum": 0.2,
+                               "maximum": 120.0, "default": 2.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="lora_cad",
+        description=(
+            "Passive channel-activity detection: Checks/Detected over "
+            "duration_s. "
+            "[read-only] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "interval_ms": {"type": "integer", "minimum": 20,
+                                "maximum": 5000, "default": 250},
+                "duration_s": {"type": "number", "minimum": 0.2,
+                               "maximum": 120.0, "default": 2.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="lora_scan",
+        description=(
+            "Passive RSSI scan across a frequency window (default: firmware "
+            "±1 MHz around the current freq). Reports Passes/Samples/Hit "
+            "events. "
+            "[read-only] [Duration: slow.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "start_mhz": {"type": "number", "minimum": 860.0,
+                              "maximum": 930.0},
+                "end_mhz": {"type": "number", "minimum": 860.0,
+                            "maximum": 930.0},
+                "duration_s": {"type": "number", "minimum": 1.0,
+                               "maximum": 120.0, "default": 20.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="lora_receive",
+        description=(
+            "Passive LoRa packet capture for duration_s (Packets/Errors/"
+            "Dropped + per-packet RSSI/SNR). A single board sees no traffic "
+            "without a second radio on the same profile. "
+            "[read-only] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "duration_s": {"type": "number", "minimum": 0.5,
+                               "maximum": 120.0, "default": 5.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="lora_config",
+        description=(
+            "(Re)configure the SX1262 pin map; None pins keep the "
+            "Cardputer-Adv cap defaults (40/39/14/5/3/6/4). Custom radio "
+            "profile is phase 2. "
+            "[allowed-write] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "sck": {"type": "integer", "minimum": 0, "maximum": 48},
+                "miso": {"type": "integer", "minimum": 0, "maximum": 48},
+                "mosi": {"type": "integer", "minimum": 0, "maximum": 48},
+                "cs": {"type": "integer", "minimum": 0, "maximum": 48},
+                "rst": {"type": "integer", "minimum": 0, "maximum": 48},
+                "busy": {"type": "integer", "minimum": 0, "maximum": 48},
+                "dio1": {"type": "integer", "minimum": 0, "maximum": 48},
+                "custom_profile": {"type": "boolean", "default": False},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="gnss_open",
+        description=(
+            "Configure the UART for the cap GNSS receiver (ATGM336H-6N; "
+            "defaults RX=13 TX=15 115200 8N1). Idempotent. "
+            "[allowed-write] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "rx_pin": {"type": "integer", "minimum": 0, "maximum": 48},
+                "tx_pin": {"type": "integer", "minimum": 0, "maximum": 48},
+                "baud": {"type": "integer", "minimum": 1200,
+                         "maximum": 921600},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="gnss_read",
+        description=(
+            "Sniff + parse the GNSS NMEA stream for duration_s: fix state, "
+            "lat/lon/alt, sats, HDOP, antenna status. Indoor runs may show "
+            "no fix (report-only). "
+            "[read-only] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "duration_s": {"type": "number", "minimum": 0.5,
+                               "maximum": 60.0, "default": 5.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="gnss_close",
+        description=(
+            "Leave UART mode so the GNSS pins are released. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="ir_config",
+        description=(
+            "(Re)configure IR TX/RX pins (defaults TX=44 onboard emitter, "
+            "RX=1 Port B receiver). Always forces the config walk. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "tx_pin": {"type": "integer", "minimum": 0, "maximum": 48},
+                "rx_pin": {"type": "integer", "minimum": 0, "maximum": 48},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="ir_setprotocol",
+        description=(
+            "Select the IR protocol by name (e.g. 'nec1') or menu number "
+            "(1-86). Exactly one of protocol/number. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "protocol": {"type": "string",
+                             "description": "Protocol name (case-insensitive)"},
+                "number": {"type": "integer", "minimum": 1, "maximum": 200,
+                           "description": "Menu number from the protocol list"},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="ir_send",
+        description=(
+            "Transmit one IR command (firmware sends 3 repeats). IR "
+            "EMISSION; with the Port B receiver in range this is the "
+            "emitter->receiver loopback path. Requires _confirmed: true. "
+            "[approval-write] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "address": {"type": "integer", "minimum": 0, "maximum": 32767},
+                "subaddress": {"type": "integer", "minimum": -1,
+                               "maximum": 32767},
+                "command": {"type": "integer", "minimum": 0, "maximum": 32767},
+                "protocol": {"type": "string",
+                             "description": "Optional protocol to set first"},
+                "_confirmed": {"type": "boolean", "default": False,
+                               "description": "Set true to confirm execution"},
+            },
+            "required": ["address", "subaddress", "command"],
+        },
+        annotations={"destructiveHint": True, "readOnlyHint": False},
+    ),
+    Tool(
+        name="ir_receive",
+        description=(
+            "One-shot IR decode monitor for duration_s: protocol/device/"
+            "command/raw-code blocks for any signal seen. "
+            "[read-only] [Duration: medium.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "duration_s": {"type": "number", "minimum": 0.5,
+                               "maximum": 60.0, "default": 5.0},
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="ir_capture_start",
+        description=(
+            "Arm the background IR capture task (non-blocking; idempotent "
+            "-- re-arming reports already_armed). "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="ir_capture_read",
+        description=(
+            "Read captured IR frames without stopping the capture: "
+            "#N proto addr/sub/cmd val t(ms) + [REPEAT]/[TRUNC] flags. "
+            "[read-only] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="ir_capture_stop",
+        description=(
+            "Stop the background IR capture and report the frame count. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="ir_close",
+        description=(
+            "Leave INFRARED mode so the IR pins are released. "
+            "[allowed-write] [Duration: fast.]"
+        ),
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    ),
+    Tool(
+        name="imu_read",
+        description=(
+            "Read one I2C register on the cap bus (SDA=8/SCL=9). Default "
+            "0x69 reg 0x00 = BMI270 WHO_AM_I (expects 0x24). Also works "
+            "for 0x18 ES8311 / 0x34 TCA8418 / 0x43 PI4IOE5V6408. "
+            "[read-only] [Duration: fast.]"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "address": {"type": "integer", "minimum": 8, "maximum": 119,
+                            "default": 105,
+                            "description": "7-bit I2C address (0x69=105 default)"},
+                "register": {"type": "integer", "minimum": 0, "maximum": 255,
+                             "default": 0},
+            },
+            "required": [],
+        },
+    ),
 ]
 
 
@@ -1728,6 +2058,142 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "bt_reset":
             hw = _get_hardware()
             result = await tools.tool_bt_reset(hardware=hw)
+
+        # -- Cardputer-Adv peripheral tier dispatch -----------------------
+        elif name == "lora_status":
+            hw = _get_hardware()
+            result = await tools.tool_lora_status(hardware=hw)
+
+        elif name == "lora_send":
+            # The APPROVAL_WRITE gate above already required literal
+            # _confirmed=true and stripped the parameter from `arguments`.
+            hw = _get_hardware()
+            result = await tools.tool_lora_send(
+                hardware=hw, payload=arguments["payload"])
+
+        elif name == "lora_setfreq":
+            hw = _get_hardware()
+            result = await tools.tool_lora_setfreq(
+                hardware=hw, mhz=arguments["mhz"])
+
+        elif name == "lora_rssi":
+            hw = _get_hardware()
+            result = await tools.tool_lora_rssi(
+                hardware=hw,
+                interval_ms=arguments.get("interval_ms", 250),
+                duration_s=arguments.get("duration_s", 2.0),
+            )
+
+        elif name == "lora_cad":
+            hw = _get_hardware()
+            result = await tools.tool_lora_cad(
+                hardware=hw,
+                interval_ms=arguments.get("interval_ms", 250),
+                duration_s=arguments.get("duration_s", 2.0),
+            )
+
+        elif name == "lora_scan":
+            hw = _get_hardware()
+            result = await tools.tool_lora_scan(
+                hardware=hw,
+                start_mhz=arguments.get("start_mhz"),
+                end_mhz=arguments.get("end_mhz"),
+                duration_s=arguments.get("duration_s", 20.0),
+            )
+
+        elif name == "lora_receive":
+            hw = _get_hardware()
+            result = await tools.tool_lora_receive(
+                hardware=hw, duration_s=arguments.get("duration_s", 5.0))
+
+        elif name == "lora_config":
+            hw = _get_hardware()
+            result = await tools.tool_lora_config(
+                hardware=hw,
+                sck=arguments.get("sck"),
+                miso=arguments.get("miso"),
+                mosi=arguments.get("mosi"),
+                cs=arguments.get("cs"),
+                rst=arguments.get("rst"),
+                busy=arguments.get("busy"),
+                dio1=arguments.get("dio1"),
+                custom_profile=arguments.get("custom_profile", False),
+            )
+
+        elif name == "gnss_open":
+            hw = _get_hardware()
+            result = await tools.tool_gnss_open(
+                hardware=hw,
+                rx_pin=arguments.get("rx_pin"),
+                tx_pin=arguments.get("tx_pin"),
+                baud=arguments.get("baud"),
+            )
+
+        elif name == "gnss_read":
+            hw = _get_hardware()
+            result = await tools.tool_gnss_read(
+                hardware=hw, duration_s=arguments.get("duration_s", 5.0))
+
+        elif name == "gnss_close":
+            hw = _get_hardware()
+            result = await tools.tool_gnss_close(hardware=hw)
+
+        elif name == "ir_config":
+            hw = _get_hardware()
+            result = await tools.tool_ir_config(
+                hardware=hw,
+                tx_pin=arguments.get("tx_pin"),
+                rx_pin=arguments.get("rx_pin"),
+            )
+
+        elif name == "ir_setprotocol":
+            hw = _get_hardware()
+            result = await tools.tool_ir_setprotocol(
+                hardware=hw,
+                protocol=arguments.get("protocol"),
+                number=arguments.get("number"),
+            )
+
+        elif name == "ir_send":
+            # The APPROVAL_WRITE gate above already required literal
+            # _confirmed=true and stripped the parameter from `arguments`.
+            hw = _get_hardware()
+            result = await tools.tool_ir_send(
+                hardware=hw,
+                address=arguments["address"],
+                subaddress=arguments["subaddress"],
+                command=arguments["command"],
+                protocol=arguments.get("protocol"),
+            )
+
+        elif name == "ir_receive":
+            hw = _get_hardware()
+            result = await tools.tool_ir_receive(
+                hardware=hw, duration_s=arguments.get("duration_s", 5.0))
+
+        elif name == "ir_capture_start":
+            hw = _get_hardware()
+            result = await tools.tool_ir_capture_start(hardware=hw)
+
+        elif name == "ir_capture_read":
+            hw = _get_hardware()
+            result = await tools.tool_ir_capture_read(hardware=hw)
+
+        elif name == "ir_capture_stop":
+            hw = _get_hardware()
+            result = await tools.tool_ir_capture_stop(hardware=hw)
+
+        elif name == "ir_close":
+            hw = _get_hardware()
+            result = await tools.tool_ir_close(hardware=hw)
+
+        elif name == "imu_read":
+            hw = _get_hardware()
+            result = await tools.tool_imu_read(
+                hardware=hw,
+                address=arguments.get("address", 0x69),
+                register=arguments.get("register", 0x00),
+            )
 
         else:
             result = {"error": f"Unknown tool: {name}"}

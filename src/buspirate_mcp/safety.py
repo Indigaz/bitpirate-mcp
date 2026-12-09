@@ -103,6 +103,35 @@ _TOOL_TIERS: dict[str, SafetyTier] = {
     "bt_scan": SafetyTier.READ_ONLY,
     "bt_server_start": SafetyTier.ALLOWED_WRITE,
     "bt_reset": SafetyTier.ALLOWED_WRITE,
+    # Cardputer-Adv peripheral tier (LoRa / GNSS / IR / IMU) -- plan
+    # 2026-12-07_cardputer-peripheral-tier-design.md §4. Policy mirrors the
+    # radio tier §1.2: emission verbs (jam, spam, cw/ear, waterfall, replay,
+    # record/load, devicebgone, meshtastic, remote) are NEVER exposed as
+    # tools; tests/test_cardputer_tiers.py asserts their absence from every
+    # cardputer tool name. RF/IR transmission tools are APPROVAL_WRITE.
+    # READ_ONLY: passive monitors + register peeks.
+    "lora_status": SafetyTier.READ_ONLY,
+    "lora_rssi": SafetyTier.READ_ONLY,
+    "lora_cad": SafetyTier.READ_ONLY,
+    "lora_scan": SafetyTier.READ_ONLY,
+    "lora_receive": SafetyTier.READ_ONLY,
+    "gnss_read": SafetyTier.READ_ONLY,
+    "ir_receive": SafetyTier.READ_ONLY,
+    "ir_capture_read": SafetyTier.READ_ONLY,
+    "imu_read": SafetyTier.READ_ONLY,
+    # ALLOWED_WRITE: board configuration / mode state, no emission.
+    "lora_setfreq": SafetyTier.ALLOWED_WRITE,
+    "lora_config": SafetyTier.ALLOWED_WRITE,
+    "gnss_open": SafetyTier.ALLOWED_WRITE,
+    "gnss_close": SafetyTier.ALLOWED_WRITE,
+    "ir_config": SafetyTier.ALLOWED_WRITE,
+    "ir_setprotocol": SafetyTier.ALLOWED_WRITE,
+    "ir_capture_start": SafetyTier.ALLOWED_WRITE,
+    "ir_capture_stop": SafetyTier.ALLOWED_WRITE,
+    "ir_close": SafetyTier.ALLOWED_WRITE,
+    # APPROVAL_WRITE: RF / IR emission (antenna-mandatory + emission gate).
+    "lora_send": SafetyTier.APPROVAL_WRITE,
+    "ir_send": SafetyTier.APPROVAL_WRITE,
     # Logic Analyzer (FALA)
     # (Logic analyzer tools removed -- no FALA on the ESP32-Bit-Pirate)
 }
