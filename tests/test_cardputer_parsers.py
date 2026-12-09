@@ -276,15 +276,20 @@ Protocol Number > """
         assert out["count"] == 0
 
     def test_receive_decode_blocks(self):
+        # REAL firmware format (InfraredController.cpp, v1.8 + fork): labels
+        # are padded, colon separated ("  Protocol : nec1"). v1.8 prints only
+        # Protocol/Device/SubDev/Command; the fork adds native-decode lines.
         text = (
             "Infrared signal received:\n"
-            "Protocol: nec1\nDevice: 0\nSubDev: 0\nCommand: 64\n"
-            "Fields: 0\nBits: 32\nRepeat: no\nState: idle\n"
-            "Raw code: 0xFF02FD\nNative: yes\n"
+            "  Protocol : nec1\n  Device   : 0\n  SubDev   : 0\n"
+            "  Command  : 64\n"
+            "  Bits     : 32\n  Repeat   : no\n"
+            "  Raw code : 0xFF02FD\n"
             "Infrared signal received:\n"
-            "Protocol: nec1\nDevice: 0\nSubDev: 0\nCommand: 65\n"
-            "Fields: 0\nBits: 32\nRepeat: yes\nState: idle\n"
-            "Raw code: 0xFF827D\nNative: yes\n"
+            "  Protocol : nec1\n  Device   : 0\n  SubDev   : 0\n"
+            "  Command  : 65\n"
+            "  Bits     : 32\n  Repeat   : yes\n"
+            "  Raw code : 0xFF827D\n"
         )
         frames = parse_ir_receive(text)
         assert len(frames) == 2
@@ -293,6 +298,25 @@ Protocol Number > """
         assert frames[0]["raw_code"] == "0xFF02FD"
         assert frames[0]["repeat"] is False
         assert frames[1]["repeat"] is True
+
+    def test_receive_v18_minimal_block(self):
+        # Official v1.8 prints no Bits/Repeat/Raw code lines; values decimal.
+        text = ("Infrared signal received:\n"
+                "  Protocol : NEC\n  Device   : 36\n  SubDev   : 0\n"
+                "  Command  : 66\n")
+        frames = parse_ir_receive(text)
+        assert len(frames) == 1
+        assert frames[0] == {"protocol": "NEC", "address": "36",
+                             "subaddress": "0", "command": "66",
+                             "repeat": False}
+
+    def test_receive_unpadded_still_parses(self):
+        # Back-compat: unpadded transcripts (older scripts) keep parsing.
+        text = ("Infrared signal received:\n"
+                "Protocol: nec1\nDevice: 0\nCommand: 64\nRaw code: 0xFF\n")
+        frames = parse_ir_receive(text)
+        assert frames[0]["protocol"] == "nec1"
+        assert frames[0]["raw_code"] == "0xFF"
 
     def test_receive_no_blocks(self):
         assert parse_ir_receive("nothing decoded here") == []

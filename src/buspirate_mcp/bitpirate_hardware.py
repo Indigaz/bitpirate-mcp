@@ -3041,17 +3041,25 @@ def parse_ir_capture(text: str) -> dict:
 
 def parse_ir_receive(text: str) -> list[dict]:
     """Parse one-shot `receive` decode blocks (field values stay strings;
-    the tool method coerces the numeric ones)."""
+    the tool method coerces the numeric ones).
+
+    Firmware prints PADDED labels ("  Protocol : nec1", "  Device   : 0" --
+    space before the colon, column-aligned; InfraredController.cpp). Official
+    v1.8 prints only Protocol/Device/SubDev/Command; post-v1.8 firmware adds
+    native-decode lines (Bits/Repeat/State/Raw code). Field values are decimal
+    strings (std::to_string); Raw code is hex. The regex tolerates padding on
+    both sides of the colon, so unpadded transcripts still parse.
+    """
     frames = []
     for blk in text.split("Infrared signal received:")[1:]:
         d: dict = {}
         for label, key in (("Protocol", "protocol"), ("Device", "address"),
                            ("SubDev", "subaddress"), ("Command", "command"),
                            ("Bits", "bits"), ("Raw code", "raw_code")):
-            m = re.search(re.escape(label) + r":\s*(\S+)", blk)
+            m = re.search(re.escape(label) + r"\s*:\s*(\S+)", blk)
             if m:
                 d[key] = m.group(1)
-        d["repeat"] = bool(re.search(r"Repeat:\s*yes", blk, re.I))
+        d["repeat"] = bool(re.search(r"Repeat\s*:\s*yes", blk, re.I))
         frames.append(d)
     return frames
 
