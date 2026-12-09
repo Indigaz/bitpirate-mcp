@@ -1582,7 +1582,17 @@ async def run_cardputer_tier(bat: Battery) -> None:
         # walk (8/9/100k) -- the session open_i2c path is rig-era and does
         # not answer the Cardputer config walk. Scan then runs via the MCP
         # session tools when open_i2c cooperates, else hardware-level.
+        # run1 (2026-12-08) audit: the FIRST imu_read triggers the
+        # _ensure_i2c_cardputer config walk and its read response can
+        # interleave with walk output -> ok=False although the bus is
+        # fine (run1: scan found all 4 expected devices; c3's second
+        # imu_read passed immediately). Retry once so the gate measures
+        # bus health, not the first-call artifact; walk diagnostics are
+        # recorded either way (lesson class of 8654e13: when raw shows
+        # success but ok=False, audit the step's own boolean plumbing).
         d_walk = await mcp_call("imu_read", {})
+        if d_walk.get("ok") is not True:
+            d_walk = await mcp_call("imu_read", {})
         d = await mcp_call("open_i2c", {"speed": 100000,
                                         "engagement_name": "battery-cardputer-i2c"})
         sid = d.get("session_id")
@@ -1600,8 +1610,9 @@ async def run_cardputer_tier(bat: Battery) -> None:
         bat.record("c2-i2c-scan", T, d_walk.get("ok") is True and not missing,
                    f"[{scan_src}] devices={[hex(x) for x in sorted(devs)]}"
                    + (f" MISSING={[hex(x) for x in sorted(missing)]}" if missing
-                      else ""),
-                   json.dumps(d)[:300])
+                      else "")
+                   + f" imu_walk={d_walk.get('ok')}/{d_walk.get('error', 'ok')}",
+                   json.dumps(d_walk)[:300])
 
         # c3 BMI270 WHO_AM_I.
         d = await mcp_call("imu_read", {})
@@ -1804,7 +1815,8 @@ def main() -> int:
         print(f"  {tier}: {t['pass']}/{t['total']}{known}")
     with open(RESULT_PATH, "w") as f:
         json.dump({"summary": s, "steps": bat.steps,
-                   "b_console": blog.snapshot()[-20000:]}, f, indent=2)
+                   "b_console": (blog.snapshot()[-20000:]
+                                 if blog is not None else "")}, f, indent=2)
     print(f"result -> {RESULT_PATH}")
     return 0 if s["passed"] == s["total"] else 1
 
