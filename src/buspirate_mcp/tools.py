@@ -1528,3 +1528,201 @@ async def tool_bt_server_start(
 async def tool_bt_reset(hardware: Any) -> dict[str, Any]:
     """Deinitialize BLE (`Bluetooth: Reset complete.`)."""
     return hardware.bt_reset()
+
+
+# ============================================================================
+# Cardputer-Adv peripheral tier -- LoRa / GNSS / IR / IMU wrappers
+# Plan: ~/.hermes/plans/2026-12-07_cardputer-peripheral-tier-design.md
+# Thin async wrappers (house pattern: ValueError -> error dict; hardware
+# exceptions propagate to the server's generic handler). Safety tiers live
+# in safety.py; APPROVAL_WRITE tools (lora_send, ir_send) require the
+# server gate's literal `_confirmed: true` before dispatch.
+# ============================================================================
+
+
+async def tool_lora_status(hardware: Any) -> dict[str, Any]:
+    """LoRa radio status: state, profile, pins, TX/RX counters, last RX."""
+    try:
+        return hardware.lora_status()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_send(hardware: Any, payload: str) -> dict[str, Any]:
+    """Transmit a LoRa packet (printable ASCII, <= 64 chars). APPROVAL_WRITE:
+    RF emission -- antenna must be fitted."""
+    try:
+        return hardware.lora_send(payload)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_setfreq(hardware: Any, mhz: float) -> dict[str, Any]:
+    """Set + persist the LoRa center frequency (860.0-930.0 MHz cap band)."""
+    try:
+        return hardware.lora_setfreq(mhz)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_rssi(hardware: Any, interval_ms: int = 250,
+                         duration_s: float = 2.0) -> dict[str, Any]:
+    """Passive RSSI monitor (samples Min/Avg/Max over duration_s)."""
+    try:
+        return hardware.lora_rssi(interval_ms=interval_ms,
+                                  duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_cad(hardware: Any, interval_ms: int = 250,
+                        duration_s: float = 2.0) -> dict[str, Any]:
+    """Passive channel-activity detection (Checks/Detected over duration_s)."""
+    try:
+        return hardware.lora_cad(interval_ms=interval_ms,
+                                 duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_scan(hardware: Any, start_mhz: float | None = None,
+                         end_mhz: float | None = None,
+                         duration_s: float = 20.0) -> dict[str, Any]:
+    """Passive RSSI scan across a frequency window (Passes/Samples/Hit)."""
+    try:
+        return hardware.lora_scan(start_mhz=start_mhz, end_mhz=end_mhz,
+                                  duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_receive(hardware: Any,
+                            duration_s: float = 5.0) -> dict[str, Any]:
+    """Passive LoRa packet capture (Packets/Errors/Dropped + per-packet)."""
+    try:
+        return hardware.lora_receive(duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_lora_config(hardware: Any, sck: int | None = None,
+                           miso: int | None = None,
+                           mosi: int | None = None,
+                           cs: int | None = None,
+                           rst: int | None = None,
+                           busy: int | None = None,
+                           dio1: int | None = None,
+                           custom_profile: bool = False) -> dict[str, Any]:
+    """(Re)configure the SX1262 pin map (None = Cardputer-Adv cap defaults)."""
+    try:
+        return hardware.lora_config(sck=sck, miso=miso, mosi=mosi, cs=cs,
+                                    rst=rst, busy=busy, dio1=dio1,
+                                    custom_profile=custom_profile)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_gnss_open(hardware: Any, rx_pin: int | None = None,
+                         tx_pin: int | None = None,
+                         baud: int | None = None) -> dict[str, Any]:
+    """Configure the UART for cap GNSS (defaults 13/15/115200 8N1)."""
+    try:
+        return hardware.gnss_open(rx_pin=rx_pin, tx_pin=tx_pin, baud=baud)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_gnss_read(hardware: Any,
+                         duration_s: float = 5.0) -> dict[str, Any]:
+    """Sniff + parse the GNSS NMEA stream (fix, lat/lon, sats, antenna)."""
+    try:
+        return hardware.gnss_read(duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_gnss_close(hardware: Any) -> dict[str, Any]:
+    """Leave UART mode so the GNSS pins are released."""
+    try:
+        return hardware.gnss_close()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_config(hardware: Any, tx_pin: int | None = None,
+                         rx_pin: int | None = None) -> dict[str, Any]:
+    """(Re)configure IR TX/RX pins (defaults 44/1; always forces the walk)."""
+    try:
+        return hardware.ir_config(tx_pin=tx_pin, rx_pin=rx_pin)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_setprotocol(hardware: Any, protocol: str | None = None,
+                              number: int | None = None) -> dict[str, Any]:
+    """Select the IR protocol by name ('nec1') or menu number."""
+    try:
+        return hardware.ir_setprotocol(protocol=protocol, number=number)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_send(hardware: Any, address: int, subaddress: int,
+                       command: int,
+                       protocol: str | None = None) -> dict[str, Any]:
+    """Transmit one IR command (3 repeats). APPROVAL_WRITE: IR emission."""
+    try:
+        return hardware.ir_send(address=address, subaddress=subaddress,
+                                command=command, protocol=protocol)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_receive(hardware: Any,
+                          duration_s: float = 5.0) -> dict[str, Any]:
+    """One-shot IR decode monitor (protocol/device/command/raw-code blocks)."""
+    try:
+        return hardware.ir_receive(duration_s=duration_s)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_capture_start(hardware: Any) -> dict[str, Any]:
+    """Arm the background IR capture task (recvarm; idempotent)."""
+    try:
+        return hardware.ir_capture_start()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_capture_read(hardware: Any) -> dict[str, Any]:
+    """Read captured IR frames without stopping the capture (recvread)."""
+    try:
+        return hardware.ir_capture_read()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_capture_stop(hardware: Any) -> dict[str, Any]:
+    """Stop the background capture and report the frame count (recvstop)."""
+    try:
+        return hardware.ir_capture_stop()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_ir_close(hardware: Any) -> dict[str, Any]:
+    """Leave INFRARED mode so the IR pins are released."""
+    try:
+        return hardware.ir_close()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+async def tool_imu_read(hardware: Any, address: int = 0x69,
+                        register: int = 0x00) -> dict[str, Any]:
+    """Read one I2C register on the cap bus (default BMI270 WHO_AM_I 0x69)."""
+    try:
+        return hardware.imu_read(address=address, register=register)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
