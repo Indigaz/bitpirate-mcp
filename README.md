@@ -10,7 +10,10 @@ UART, SPI (incl. the on-device flash shell), I2C (master **and** slave),
 peripherals** (IR, LoRa, GNSS, IMU) capabilities as MCP tools over stdio, so
 an AI agent can probe, dump and analyze firmware on a target board
 end-to-end: attach a device to the ESP32, let the agent drive the tools, and
-get extracted binaries and analysis out the other end.
+get extracted binaries and analysis out the other end. It detects firmware
+capability gaps in-band and degrades gracefully on the official v1.8 release -
+clear per-command errors instead of timeouts, and a blocking-receive IR
+capture fallback - proven on stock hardware.
 
 A port of [buspirate-mcp](https://github.com/mplogas/buspirate-mcp)
 (Marc Plogas, MIT) from the BusPirate 6's BPIO2 binary protocol to the
@@ -210,7 +213,9 @@ missing commands in-band on first use (the firmware answers
 returns a clear `FirmwareCapabilityError` — e.g. `Firmware lacks 'xfer' - raw
 1-Wire transfer (xfer) landed upstream after the v1.8 release (PR #201,
 merged 2026-12-01); flash a post-v1.8 build` — instead of timing out. Repeat
-calls fast-fail without touching the wire.
+calls fast-fail without touching the wire. Verified on official v1.8
+hardware 2026-12-09: a 12/12-step on-device proof (see Testing &
+verification) exercised every row below on a stock Cardputer-Adv.
 
 | Tool group | Official v1.8 | Post-v1.8 upstream* | Bench fork** |
 |---|---|---|---|
@@ -227,9 +232,11 @@ calls fast-fail without touching the wire.
 \*\* Indigaz/ESP32-Bit-Pirate `pioarduino` (adds background IR capture
 `recvarm`/`recvread`/`recvstop` + timed terminal select for headless boots).
 
-† LoRa on the **Cardputer-Adv** under official v1.8: the cap radio's
-PI4IOE power/antenna bring-up (upstream `d5a16774`) postdates v1.8 — the
-radio probe may fail there; use a post-v1.8 build for Cardputer LoRa.
+† LoRa on the **Cardputer-Adv** under official v1.8: `lora_status` verified
+working 2026-12-09 (full profile + cap pins). The cap radio's PI4IOE
+power/antenna bring-up (upstream `d5a16774`) postdates v1.8, so the transmit
+path is unverified on stock builds - use a post-v1.8 build for Cardputer
+LoRa send.
 
 IR fallback note: without `recvarm` there is no background decode task — each
 `ir_capture_read` opens a short blocking-receive window (the `receive`
@@ -285,7 +292,7 @@ re-points any free GPIO.
 
 ## Testing & verification
 
-- **420 unit tests**, all passing. The device layer is tested with a
+- **437 unit tests**, all passing. The device layer is tested with a
   **transcript-driven protocol mock** (`FakeSerial`): scripted firmware
   transcripts are released only after the triggering command is written,
   simulating real round-trip latency so command/response pairing cannot bleed
@@ -296,6 +303,9 @@ re-points any free GPIO.
   guard). Cardputer additions: parser unit tests (LoRa status/profile, NMEA
   sentences, IR frames, BMI270 WHO_AM_I) and safety-tier/policy tests for
   the 20 peripherals tools (incl. the emission-verb absence assertion).
+  Firmware-capability additions: `tests/test_firmware_capability.py` (15
+  tests - in-band detection, `uread` trap recovery, IR fallback, fast-fail
+  cache) and real-format padded-label IR parser tests.
 - **Live-verified on hardware** (ESP32-S3 devkit + Bit-Pirate v1.8, no target
   attached - no-chip paths): DIO read, edge counter, drive-HIGH/LOW
   self-test; instruction syntax `[0x9F r:3]` (floating bus, correct);
@@ -323,6 +333,15 @@ re-points any free GPIO.
   so the rig ports are never touched. With `RIG_WIFI_SSID`/`RIG_WIFI_PASS`
   set, r4/r5 join a real AP instead. The pre-radio baseline was 92/92.
   `scripts/protocol_battery.py`.
+- **On-device capability proof (2026-12-09): 12/12 gated steps PASS on
+  official v1.8** - M5Stack Cardputer-Adv on the stock release firmware, no
+  bench patches, no flashing: console wake via the boot terminal-selection
+  menu; BMI270 WHO_AM_I `0x24` + all 4 onboard I2C devices; clear
+  `FirmwareCapabilityError` for `freqms`/`xfer`/`wizreport`/`logiccap`; the
+  `uread` autocorrect trap fired and recovered in-band (streamer banner →
+  ENTER → console alive → fast-fail from cache); IR blocking-receive
+  fallback mechanics clean; capability map = exactly the 8 expected roots;
+  teardown to `HIZ>`. `lora_status` verified working on v1.8.
 - **Firmware baseline**: the bench flash tree runs a clone of the upstream
   `pioarduino` branch (native #201-203 plus the owner's refined pin-release
   fix) carrying five small local bench patches (CH340 UART console env,
@@ -353,10 +372,11 @@ re-points any free GPIO.
 | Radio phase 2 (Dec 2026) | credential-free r4/r5 uplink: B-AP `RIGAP` softAP ladder + `rig-responder` v1.23/v1.24 (192.168.5.0/24 subnet separation); battery grown to 104 steps |
 | SPI tier (Dec 2026) | `rig-responder` v1.25 console-activated SPI-slave role (`SPI on`/`SPI off`, RDID preset protocol, mutually exclusive with 1-Wire + mirror-in); battery spi tier x1-x9 + gauntlet B-console fixture (19 steps) |
 | Cardputer tier (Dec 2026) | 20 peripherals tools for the M5Stack Cardputer-Adv - IR (incl. background capture via fork bench patch), LoRa SX1262, GNSS ATGM336H, BMI270 IMU (90 tools, 420 tests); `lora_send`/`ir_send` approval-gated; battery cardputer tier c1-c16: 17/17 on hardware 2026-12-09 (130 steps total) |
+| Firmware-capability tier (Dec 2026) | In-band capability detection + `FirmwareCapabilityError` with per-root guidance; `uread` autocorrect-trap recovery; blocking-receive IR capture fallback; padded-label IR parser fix (PRs #6/#7); on-device proof **12/12 PASS on official v1.8** (90 tools, 437 tests) |
 
 ### Upstream firmware PRs (geo-tp/ESP32-Bit-Pirate)
 
-| PR | Fix | Status (2026-12-04) |
+| PR | Fix | Status (2026-12-09) |
 |---|---|---|
 | [#201](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/201) | onewire: add `xfer` command (raw 1-Wire transfer primitive) | merged 2026-12-01 |
 | [#202](https://github.com/geo-tp/ESP32-Bit-Pirate/pull/202) | uart: add `uread` bounded read; stop redundant UART re-init | merged 2026-12-01 |
@@ -410,8 +430,9 @@ are part of upstream `pioarduino`.
   [Christian Brooks](https://github.com/Indigaz) (Indigaz), who owns the
   hardware, set the goals, and reviews the work.
 - **Method**: every firmware-facing string is grounded in v1.8 source; the
-  whole port is test-first (420 unit tests) and verified end-to-end on a real
-  two-board rig + Cardputer-Adv (130-step protocol battery) before each
+  whole port is test-first (437 unit tests) and verified end-to-end on a real
+  two-board rig + Cardputer-Adv (130-step protocol battery), and against the
+  stock official release (12/12 on-device capability proof), before each
   phase ships.
 
 ## License
